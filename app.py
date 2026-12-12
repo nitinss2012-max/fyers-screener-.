@@ -18,84 +18,6 @@ IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
 DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
-FNO_FALLBACK = [
-    ("360ONE", "Financial Services"), ("ABB", "Capital Goods"), ("ABCAPITAL", "Financial Services"),
-    ("ADANIENSOL", "Power"), ("ADANIENT", "Metals & Mining"), ("ADANIGREEN", "Power"),
-    ("ADANIPORTS", "Services"), ("ADANIPOWER", "Power"), ("ALKEM", "Healthcare"),
-    ("AMBER", "Consumer Durables"), ("AMBUJACEM", "Construction Materials"), ("ANGELONE", "Financial Services"),
-    ("APLAPOLLO", "Capital Goods"), ("APOLLOHOSP", "Healthcare"), ("ASHOKLEY", "Automobile"),
-    ("ASIANPAINT", "Consumer Durables"), ("ASTRAL", "Capital Goods"), ("AUBANK", "Financial Services"),
-    ("AUROPHARMA", "Healthcare"), ("AXISBANK", "Financial Services"), ("BAJAJ-AUTO", "Automobile"),
-    ("BAJAJFINSV", "Financial Services"), ("BAJAJHLDNG", "Financial Services"), ("BAJFINANCE", "Financial Services"),
-    ("BANDHANBNK", "Financial Services"), ("BANKBARODA", "Financial Services"), ("BANKINDIA", "Financial Services"),
-    ("BDL", "Capital Goods"), ("BEL", "Capital Goods"), ("BHARATFORG", "Automobile"),
-    ("BHARTIARTL", "Telecom"), ("BHEL", "Capital Goods"), ("BIOCON", "Healthcare"),
-    ("BLUESTARCO", "Consumer Durables"), ("BOSCHLTD", "Automobile"), ("BPCL", "Oil & Gas"),
-    ("BRITANNIA", "FMCG"), ("BSE", "Financial Services"), ("CAMS", "Financial Services"),
-    ("CANBK", "Financial Services"), ("CDSL", "Financial Services"), ("CGPOWER", "Capital Goods"),
-    ("CHOLAFIN", "Financial Services"), ("CIPLA", "Healthcare"), ("COALINDIA", "Oil & Gas"),
-    ("COCHINSHIP", "Capital Goods"), ("COFORGE", "IT"), ("COLPAL", "FMCG"),
-    ("CONCOR", "Services"), ("COROMANDEL", "Chemicals"), ("CROMPTON", "Consumer Durables"),
-    ("CUB", "Financial Services"), ("CUMMINSIND", "Capital Goods"), ("CYIENT", "IT"),
-    ("DABUR", "FMCG"), ("DALBHARAT", "Construction Materials"), ("DELHIVERY", "Services"),
-    ("DIVISLAB", "Healthcare"), ("DIXON", "Consumer Durables"), ("DLF", "Realty"),
-    ("DMART", "Consumer Services"), ("DRREDDY", "Healthcare"), ("EICHERMOT", "Automobile"),
-    ("ETERNAL", "Consumer Services"), ("EXIDEIND", "Automobile"), ("FEDERALBNK", "Financial Services"),
-    ("FORTIS", "Healthcare"), ("GAIL", "Oil & Gas"), ("GLENMARK", "Healthcare"),
-    ("GMRAIRPORT", "Services"), ("GODREJCP", "FMCG"), ("GODREJPROP", "Realty"),
-    ("GRANULES", "Healthcare"), ("GRASIM", "Construction Materials"), ("HAL", "Capital Goods"),
-    ("HAVELLS", "Consumer Durables"), ("HCLTECH", "IT"), ("HDFCAMC", "Financial Services"),
-    ("HDFCBANK", "Financial Services"), ("HDFCLIFE", "Financial Services"), ("HEROMOTOCO", "Automobile"),
-    ("HFCL", "Telecom"), ("HINDALCO", "Metals & Mining"), ("HINDCOPPER", "Metals & Mining"),
-    ("HINDPETRO", "Oil & Gas"), ("HINDUNILVR", "FMCG"), ("HINDZINC", "Metals & Mining"),
-    ("HUDCO", "Financial Services"), ("ICICIBANK", "Financial Services"), ("ICICIGI", "Financial Services"),
-    ("ICICIPRULI", "Financial Services"), ("IDEA", "Telecom"), ("IDFCFIRSTB", "Financial Services"),
-    ("IEX", "Financial Services"), ("IGL", "Oil & Gas"), ("IIFL", "Financial Services"),
-    ("INDHOTEL", "Consumer Services"), ("INDIANB", "Financial Services"), ("INDIGO", "Services"),
-    ("INDUSINDBK", "Financial Services"), ("INDUSTOWER", "Telecom"), ("INFY", "IT"),
-    ("IOC", "Oil & Gas"), ("IRB", "Construction"), ("IRCTC", "Consumer Services"),
-    ("IRFC", "Financial Services"), ("ITC", "FMCG"), ("JINDALSTEL", "Metals & Mining"),
-    ("JIOFIN", "Financial Services"), ("JSWENERGY", "Power"), ("JSWSTEEL", "Metals & Mining"),
-    ("JUBLFOOD", "Consumer Services"), ("KALYANKJIL", "Consumer Durables"), ("KAYNES", "Capital Goods"),
-    ("KEI", "Capital Goods"), ("KFINTECH", "Financial Services"), ("KOTAKBANK", "Financial Services"),
-    ("KPITTECH", "IT"), ("LAURUSLABS", "Healthcare"), ("LICHSGFIN", "Financial Services"),
-    ("LICI", "Financial Services"), ("LODHA", "Realty"), ("LT", "Construction"),
-    ("LTF", "Financial Services"), ("LTIM", "IT"), ("LTTS", "IT"),
-    ("LUPIN", "Healthcare"), ("M&M", "Automobile"), ("M&MFIN", "Financial Services"),
-    ("MANAPPURAM", "Financial Services"), ("MANKIND", "Healthcare"), ("MARICO", "FMCG"),
-    ("MARUTI", "Automobile"), ("MAXHEALTH", "Healthcare"), ("MAZDOCK", "Capital Goods"),
-    ("MCX", "Financial Services"), ("MFSL", "Financial Services"), ("MGL", "Oil & Gas"),
-    ("MOTHERSON", "Automobile"), ("MPHASIS", "IT"), ("MRF", "Automobile"),
-    ("MUTHOOTFIN", "Financial Services"), ("NATIONALUM", "Metals & Mining"), ("NAUKRI", "Consumer Services"),
-    ("NBCC", "Construction"), ("NCC", "Construction"), ("NESTLEIND", "FMCG"),
-    ("NHPC", "Power"), ("NMDC", "Metals & Mining"), ("NTPC", "Power"),
-    ("NUVAMA", "Financial Services"), ("NYKAA", "Consumer Services"), ("OBEROIRLTY", "Realty"),
-    ("OFSS", "IT"), ("OIL", "Oil & Gas"), ("ONGC", "Oil & Gas"),
-    ("PAGEIND", "Textiles"), ("PATANJALI", "FMCG"), ("PAYTM", "Financial Services"),
-    ("PERSISTENT", "IT"), ("PETRONET", "Oil & Gas"), ("PFC", "Financial Services"),
-    ("PGEL", "Consumer Durables"), ("PHOENIXLTD", "Realty"), ("PIDILITIND", "Chemicals"),
-    ("PIIND", "Chemicals"), ("PNB", "Financial Services"), ("PNBHOUSING", "Financial Services"),
-    ("POLICYBZR", "Financial Services"), ("POLYCAB", "Capital Goods"), ("POONAWALLA", "Financial Services"),
-    ("POWERGRID", "Power"), ("POWERINDIA", "Capital Goods"), ("PPLPHARMA", "Healthcare"),
-    ("PRESTIGE", "Realty"), ("RBLBANK", "Financial Services"), ("RECLTD", "Financial Services"),
-    ("RELIANCE", "Oil & Gas"), ("RVNL", "Construction"), ("SAIL", "Metals & Mining"),
-    ("SAMMAANCAP", "Financial Services"), ("SBICARD", "Financial Services"), ("SBILIFE", "Financial Services"),
-    ("SBIN", "Financial Services"), ("SHREECEM", "Construction Materials"), ("SHRIRAMFIN", "Financial Services"),
-    ("SIEMENS", "Capital Goods"), ("SJVN", "Power"), ("SOLARINDS", "Chemicals"),
-    ("SONACOMS", "Automobile"), ("SRF", "Chemicals"), ("SUNPHARMA", "Healthcare"),
-    ("SUPREMEIND", "Capital Goods"), ("SUZLON", "Capital Goods"), ("SYNGENE", "Healthcare"),
-    ("TATACHEM", "Chemicals"), ("TATACOMM", "Telecom"), ("TATACONSUM", "FMCG"),
-    ("TATAELXSI", "IT"), ("TATAMOTORS", "Automobile"), ("TATAPOWER", "Power"),
-    ("TATASTEEL", "Metals & Mining"), ("TATATECH", "IT"), ("TCS", "IT"),
-    ("TECHM", "IT"), ("TIINDIA", "Automobile"), ("TITAGARH", "Capital Goods"),
-    ("TITAN", "Consumer Durables"), ("TORNTPHARM", "Healthcare"), ("TORNTPOWER", "Power"),
-    ("TRENT", "Consumer Services"), ("TVSMOTOR", "Automobile"), ("ULTRACEMCO", "Construction Materials"),
-    ("UNIONBANK", "Financial Services"), ("UNITDSPR", "FMCG"), ("UNOMINDA", "Automobile"),
-    ("UPL", "Chemicals"), ("VBL", "FMCG"), ("VEDL", "Metals & Mining"),
-    ("VOLTAS", "Consumer Durables"), ("WIPRO", "IT"), ("YESBANK", "Financial Services"),
-    ("ZYDUSLIFE", "Healthcare")
-]
-
 BULLISH_WORDS = [
     "order", "wins", "won", "bagged", "profit", "surge", "jump", "approval", "approved",
     "usfda", "dividend", "bonus", "buyback", "upgrade", "target raised", "outperform",
@@ -155,7 +77,6 @@ def extract_auth_code(raw_input):
 
 
 def classify_headline_sentiment(headline):
-    """बातमीच्या शीर्षकावरून Bullish / Bearish / Neutral वर्गीकरण"""
     low = headline.lower()
     b_score = sum(1 for w in BULLISH_WORDS if w in low)
     s_score = sum(1 for w in BEARISH_WORDS if w in low)
@@ -168,7 +89,6 @@ def classify_headline_sentiment(headline):
 
 @st.cache_data(ttl=1800)
 def fetch_stock_news(symbol_name, weekend_only=False):
-    """Google News RSS मधून ताज्या किंवा शनिवार-रविवारच्या बातम्या मिळवणे"""
     try:
         query = urllib.parse.quote(f"{symbol_name} share price NSE stock news")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -177,7 +97,6 @@ def fetch_stock_news(symbol_name, weekend_only=False):
             root = ET.fromstring(resp.content)
             items = root.findall(".//item")[:6]
             now_ist = datetime.now(IST)
-            # या आठवड्याचा शनिवार (weekday 5) आणि रविवार (weekday 6) काढा
             days_since_sat = (now_ist.weekday() - 5) % 7
             sat_start = (now_ist - timedelta(days=days_since_sat)).replace(hour=0, minute=0, second=0, microsecond=0)
             sun_end = sat_start + timedelta(days=2)
@@ -282,7 +201,7 @@ def load_stock_universe(csv_path="fno_stocks.csv"):
         for _, row in df_list.iterrows():
             rows.append((str(row["symbol"]).strip(), str(row.get("sector", "F&O")).strip()))
     else:
-        rows = FNO_FALLBACK
+        rows = [("RELIANCE", "Oil & Gas"), ("TCS", "IT"), ("SBIN", "Financial Services")]
 
     seen = set()
     universe = []
@@ -316,15 +235,9 @@ def get_candles(fyers, symbol, resolution, days_back):
 
 
 def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
-    """
-    मागील 1-Day कॅन्डलवर Bullish किंवा Bearish कॅन्डलस्टिक पॅटर्न ओळखणे:
-    - Bullish: Bullish Engulfing, Hammer, Strong Bullish Marubozu / Breakout
-    - Bearish: Bearish Engulfing, Shooting Star, Strong Bearish Marubozu / Breakdown
-    """
     if len(df_daily) < 22:
         return None, None, 0.0
 
-    # मागील पूर्ण झालेली किंवा सक्रिय कॅन्डल (c1) आणि तिच्या आधीची कॅन्डल (c0)
     c0 = df_daily.iloc[-2]
     c1 = df_daily.iloc[-1]
     avg_vol_20 = df_daily["volume"].iloc[-21:-1].mean()
@@ -348,35 +261,26 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     prev_10_high = df_daily["high"].iloc[-11:-1].max()
     prev_10_low = df_daily["low"].iloc[-11:-1].min()
 
-    # --- BULLISH PATTERNS ---
-    is_bullish_engulfing = (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.55)
-    is_hammer = (lower_wick >= body * 2.0) and (upper_wick <= body * 0.4) and (cl1 >= o1)
-    is_bullish_marubozu = (cl1 > o1) and (body_ratio >= 0.72) and (cl1 > prev_10_high or cl1 > h0)
-
-    if is_bullish_engulfing:
+    # Bullish Patterns
+    if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.55):
         return "Bullish", "Bullish Engulfing", rel_vol
-    if is_hammer:
+    if (lower_wick >= body * 2.0) and (upper_wick <= body * 0.4) and (cl1 >= o1):
         return "Bullish", "Hammer", rel_vol
-    if is_bullish_marubozu:
+    if (cl1 > o1) and (body_ratio >= 0.72) and (cl1 > prev_10_high or cl1 > h0):
         return "Bullish", "Strong Bullish Breakout", rel_vol
 
-    # --- BEARISH PATTERNS ---
-    is_bearish_engulfing = (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.55)
-    is_shooting_star = (upper_wick >= body * 2.0) and (lower_wick <= body * 0.4) and (cl1 <= o1)
-    is_bearish_marubozu = (cl1 < o1) and (body_ratio >= 0.72) and (cl1 < prev_10_low or cl1 < l0)
-
-    if is_bearish_engulfing:
+    # Bearish Patterns
+    if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.55):
         return "Bearish", "Bearish Engulfing", rel_vol
-    if is_shooting_star:
+    if (upper_wick >= body * 2.0) and (lower_wick <= body * 0.4) and (cl1 <= o1):
         return "Bearish", "Shooting Star", rel_vol
-    if is_bearish_marubozu:
+    if (cl1 < o1) and (body_ratio >= 0.72) and (cl1 < prev_10_low or cl1 < l0):
         return "Bearish", "Strong Bearish Breakdown", rel_vol
 
     return None, None, rel_vol
 
 
 def check_5min_confirmation(df_5m, bias, full_day=True):
-    """5-Minute चार्टवर Bullish किंवा Bearish कन्फर्मेशन व फॉलो-अप तपासणे"""
     if len(df_5m) < 15 or bias not in ("Bullish", "Bearish"):
         return False, None
 
@@ -396,7 +300,147 @@ def check_5min_confirmation(df_5m, bias, full_day=True):
 
         if bias == "Bullish":
             res_level = window["high"].max()
-            cond_1 = (
-                c_trig["close"] > res_level
-                and c_trig["close"] > c_trig["open"]
-  
+            b1 = c_trig["close"] > res_level and c_trig["close"] > c_trig["open"]
+            b2 = avg_5m_vol == 0 or c_trig["volume"] > avg_5m_vol * 1.3
+            b3 = c_follow["close"] >= c_trig["close"]
+            if b1 and b2 and b3:
+                return True, c_follow["datetime"].strftime("%d-%m %H:%M")
+
+        elif bias == "Bearish":
+            sup_level = window["low"].min()
+            s1 = c_trig["close"] < sup_level and c_trig["close"] < c_trig["open"]
+            s2 = avg_5m_vol == 0 or c_trig["volume"] > avg_5m_vol * 1.3
+            s3 = c_follow["close"] <= c_trig["close"]
+            if s1 and s2 and s3:
+                return True, c_follow["datetime"].strftime("%d-%m %H:%M")
+
+    return False, None
+
+
+stock_list = load_stock_universe("fno_stocks.csv")
+st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
+
+tab1, tab2 = st.tabs([
+    "🕯️ 1D Candlestick + 5m Confirmation",
+    "📰 शनिवार-रविवार न्यूज (सोमवारचा Bullish/Bearish अंदाज)"
+])
+
+with tab1:
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        min_vol_mult = st.slider("1D किमान व्हॉल्यूम (सरासरीच्या पट)", 1.0, 3.0, 1.3, 0.1)
+    with col2:
+        bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
+    with col3:
+        scan_mode = st.selectbox("5m कन्फर्मेशन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live)"])
+
+    if st.button("🚀 Candlestick स्कॅन सुरू करा"):
+        current_store = load_store()
+        active_token = current_store.get("access_token", "").strip()
+        active_cid = current_store.get("client_id", "").strip()
+
+        if not active_token or not active_cid:
+            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
+        else:
+            fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+            matches = []
+            progress = st.progress(0)
+            status_text = st.empty()
+            is_full_day = scan_mode.startswith("संपूर्ण")
+
+            for idx, (fyers_symbol, short_name, sector) in enumerate(stock_list):
+                status_text.text(f"स्कॅनिंग: {short_name} ({idx + 1}/{len(stock_list)})")
+                try:
+                    df_d = get_candles(fyers, fyers_symbol, "D", 45)
+                    df_5m = get_candles(fyers, fyers_symbol, "5", 7)
+                    if not df_d.empty and not df_5m.empty:
+                        bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
+                        if bias:
+                            if bias_filter == "फक्त Bullish" and bias != "Bullish":
+                                pass
+                            elif bias_filter == "फक्त Bearish" and bias != "Bearish":
+                                pass
+                            else:
+                                confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=is_full_day)
+                                if confirmed:
+                                    matches.append({
+                                        "Signal": "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish",
+                                        "Stock": short_name,
+                                        "Sector": sector,
+                                        "1D_Pattern": pattern_name,
+                                        "5m_Confirm_Time": trig_time,
+                                        "LTP": round(df_5m["close"].iloc[-1], 2),
+                                        "1D_Vol": f"{rel_vol}x",
+                                        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+                                    })
+                    time.sleep(0.15)
+                except Exception:
+                    pass
+                progress.progress((idx + 1) / len(stock_list))
+
+            status_text.text("स्कॅनिंग पूर्ण झाले.")
+            if matches:
+                st.success(f"🎉 एकूण {len(matches)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
+                st.dataframe(
+                    pd.DataFrame(matches),
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
+
+with tab2:
+    st.markdown("या टॅबमध्ये **शनिवार व रविवारच्या** ताज्या बातम्या तपासून सोमवारी कोणत्या F&O स्टॉकमध्ये **Bullish** किंवा **Bearish** हालचाल होऊ शकते याचा अंदाज दिला जातो.")
+    news_limit = st.slider("किती F&O स्टॉक्सच्या शनिवार-रविवार बातम्या तपासायच्या?", 20, len(stock_list), 60, 10)
+
+    if st.button("📰 शनिवार-रविवार न्यूज स्कॅन करा (सोमवारचा अंदाज)"):
+        weekend_hits = []
+        progress_n = st.progress(0)
+        status_n = st.empty()
+
+        target_stocks = stock_list[:news_limit]
+        for idx, (_, short_name, sector) in enumerate(target_stocks):
+            status_n.text(f"शनिवार-रविवार बातम्या तपासत आहे: {short_name} ({idx + 1}/{len(target_stocks)})")
+            news_items = fetch_stock_news(short_name, weekend_only=True)
+            if news_items:
+                bull_cnt = sum(1 for n in news_items if "Bullish" in n["sentiment"])
+                bear_cnt = sum(1 for n in news_items if "Bearish" in n["sentiment"])
+
+                if bull_cnt > bear_cnt:
+                    monday_bias = "🟢 Bullish शक्यता"
+                elif bear_cnt > bull_cnt:
+                    monday_bias = "🔴 Bearish शक्यता"
+                else:
+                    monday_bias = "🟡 Mixed / Watch"
+
+                weekend_hits.append({
+                    "Monday_Outlook": monday_bias,
+                    "Stock": short_name,
+                    "Sector": sector,
+                    "Top_Weekend_Headline": news_items[0]["title"],
+                    "Published_IST": news_items[0]["published"],
+                    "News_Link": news_items[0]["link"],
+                    "All_News": news_items
+                })
+            progress_n.progress((idx + 1) / len(target_stocks))
+
+        status_n.text("शनिवार-रविवार बातम्यांचे विश्लेषण पूर्ण झाले.")
+        if weekend_hits:
+            st.success(f"📌 शनिवार-रविवारच्या बातम्या असलेले {len(weekend_hits)} F&O स्टॉक्स सापडले!")
+            summary_df = pd.DataFrame(weekend_hits)[["Monday_Outlook", "Stock", "Sector", "Published_IST", "Top_Weekend_Headline", "News_Link"]]
+            st.dataframe(
+                summary_df,
+                column_config={"News_Link": st.column_config.LinkColumn("बातमी वाचा", display_text="Open News")},
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.subheader("सविस्तर बातम्या")
+            for item in weekend_hits:
+                with st.expander(f"{item['Monday_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=False):
+                    for n in item["All_News"]:
+                        st.markdown(f"- **{n['sentiment']}** ({n['published']}): [{n['title']}]({n['link']})")
+        else:
+            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
+                
