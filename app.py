@@ -1,14 +1,17 @@
 import json
 import os
 import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 import pandas as pd
+import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="Fyers 218 F&O Screener", layout="wide")
-st.title("📈 Fyers Breakout & Follow-up Screener (218 F&O)")
+st.title("📈 Fyers Breakout & Follow-up Screener (F&O)")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
@@ -94,7 +97,6 @@ FNO_FALLBACK = [
 
 
 def load_store():
-    """Streamlit Secrets किंवा स्थानिक JSON मधून सेव्ह केलेली माहिती वाचणे"""
     data = {
         "client_id": st.secrets.get("FYERS_CLIENT_ID", "") if "FYERS_CLIENT_ID" in st.secrets else "",
         "secret_key": st.secrets.get("FYERS_SECRET_KEY", "") if "FYERS_SECRET_KEY" in st.secrets else "",
@@ -126,24 +128,43 @@ def save_store(client_id, secret_key, redirect_uri, access_token, token_date):
 
 
 def extract_auth_code(raw_input):
-    """संपूर्ण Redirect URL किंवा थेट auth_code मधून शुद्ध auth_code काढणे"""
     text = raw_input.strip()
     if "auth_code=" in text:
         parsed = urlparse(text)
         qs = parse_qs(parsed.query)
         if "auth_code" in qs and qs["auth_code"]:
             return qs["auth_code"][0].strip()
-        # Fallback split
         part = text.split("auth_code=", 1)[1]
         return part.split("&", 1)[0].strip()
     return text
+
+
+@st.cache_data(ttl=1800)
+def fetch_stock_news(symbol_name):
+    """Google News RSS मधून स्टॉकच्या ताज्या २ बातम्या मिळवणे"""
+    try:
+        query = urllib.parse.quote(f"{symbol_name} share price NSE stock news")
+        url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
+        resp = requests.get(url, timeout=5)
+        if resp.status_code == 200:
+            root = ET.fromstring(resp.content)
+            items = root.findall(".//item")[:2]
+            news_list = []
+            for item in items:
+                title = item.find("title").text if item.find("title") is not None else ""
+                link = item.find("link").text if item.find("link") is not None else ""
+                if title and link:
+                    news_list.append((title, link))
+            return news_list
+    except Exception:
+        pass
+    return []
 
 
 store = load_store()
 today_str = datetime.now(IST).strftime("%Y-%m-%d")
 is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
 
-# १. सकाळचा ऑटो-लॉगिन आणि टोकन जनरेशन विभाग
 if is_today_valid:
     st.success(f"✅ आजचा ({today_str}) Access Token सक्रिय आहे! थेट स्कॅन सुरू करा.")
 else:
@@ -159,7 +180,6 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
         st.success("API माहिती सेव्ह झाली!")
         st.rerun()
 
-    # थेट Fyers Login लिंक तयार करणे
     if client_id.strip() and secret_key.strip():
         try:
             session = fyersModel.SessionModel(
@@ -194,6 +214,16 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
     else:
         st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
 
+# २. स्क्रीनर फिल्टर स्लाइडर्स
+with st.expander("⚙️ Screener Filters (निकष बदला)", expanded=True):
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        max_range_pct = st.slider("कमाल कन्सोलिडेशन रेंज (%)", min_value=4.0, max_value=15.0, value=9.0, step=0.5)
+    with col2:
+        min_vol_mult = st.slider("1D व्हॉल्यूम स्पाइक (सरासरीच्या पट)", min_value=1.2, max_value=3.0, value=1.5, step=0.1)
+    with col3:
+        scan_mode = st.selectbox("5m स्कॅन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live Latest)"])
+
 
 def load_stock_universe(csv_path="fno_stocks.csv"):
     rows = []
@@ -204,9 +234,13 @@ def load_stock_universe(csv_path="fno_stocks.csv"):
     else:
         rows = FNO_FALLBACK
 
+    seen = set()
     universe = []
     for raw_sym, sector in rows:
         fyers_sym = raw_sym if raw_sym.startswith("NSE:") else f"NSE:{raw_sym}-EQ"
+        if fyers_sym in seen:
+            continue
+        seen.add(fyers_sym)
         short_name = fyers_sym.replace("NSE:", "").replace("-EQ", "")
         universe.append((fyers_sym, short_name, sector if sector else "F&O"))
     return universe
@@ -231,51 +265,62 @@ def get_candles(fyers, symbol, resolution, days_back):
     return pd.DataFrame()
 
 
-def check_daily_setup(df_daily):
+def check_daily_setup(df_daily, range_limit, vol_mult):
     if len(df_daily) < 25:
-        return False, 0.0
+        return False, 0.0, 0.0
     recent_15 = df_daily.iloc[-16:-1]
     high_15 = recent_15["high"].max()
     low_15 = recent_15["low"].min()
     if low_15 <= 0:
-        return False, 0.0
-    range_pct = ((high_15 - low_15) / low_15) * 100
+        return False, 0.0, 0.0
+    range_pct = round(((high_15 - low_15) / low_15) * 100, 2)
     avg_vol_20 = df_daily["volume"].iloc[-21:-1].mean()
     latest_vol = df_daily["volume"].iloc[-1]
     latest_close = df_daily["close"].iloc[-1]
 
-    is_tight_range = range_pct < 8.0
+    is_tight_range = range_pct <= range_limit
     is_breakout = latest_close > high_15
-    is_vol_spike = avg_vol_20 > 0 and latest_vol > (avg_vol_20 * 1.8)
+    is_vol_spike = avg_vol_20 > 0 and latest_vol >= (avg_vol_20 * vol_mult)
     rel_vol = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else 0.0
-    return (is_tight_range and is_breakout and is_vol_spike), rel_vol
+    return (is_tight_range and is_breakout and is_vol_spike), rel_vol, range_pct
 
 
-def check_5min_followup(df_5m):
+def check_5min_followup(df_5m, full_day=True):
     if len(df_5m) < 15:
         return False, None
-    prev_resistance = df_5m["high"].iloc[-12:-2].max()
-    avg_5m_vol = df_5m["volume"].iloc[-12:-2].mean()
-    breakout_candle = df_5m.iloc[-2]
-    followup_candle = df_5m.iloc[-1]
 
-    cond_bo = (
-        breakout_candle["close"] > prev_resistance
-        and breakout_candle["close"] > breakout_candle["open"]
-        and (avg_5m_vol == 0 or breakout_candle["volume"] > avg_5m_vol * 1.5)
-    )
-    cond_fu = (
-        followup_candle["close"] >= breakout_candle["close"]
-        and (avg_5m_vol == 0 or followup_candle["volume"] > avg_5m_vol * 1.1)
-    )
-    if cond_bo and cond_fu:
-        return True, followup_candle["datetime"].strftime("%d-%m %H:%M")
+    if not full_day:
+        indices = [len(df_5m) - 2]
+    else:
+        last_date = df_5m["datetime"].dt.date.iloc[-1]
+        today_mask = df_5m["datetime"].dt.date == last_date
+        day_indices = df_5m.index[today_mask].tolist()
+        indices = [i for i in day_indices if 10 <= i <= len(df_5m) - 2]
+
+    for i in reversed(indices):
+        prev_resistance = df_5m["high"].iloc[i - 10:i].max()
+        avg_5m_vol = df_5m["volume"].iloc[i - 10:i].mean()
+        bo = df_5m.iloc[i]
+        fu = df_5m.iloc[i + 1]
+
+        cond_bo = (
+            bo["close"] > prev_resistance
+            and bo["close"] > bo["open"]
+            and (avg_5m_vol == 0 or bo["volume"] > avg_5m_vol * 1.4)
+        )
+        cond_fu = (
+            fu["close"] >= bo["close"]
+            and (avg_5m_vol == 0 or fu["volume"] > avg_5m_vol * 1.0)
+        )
+        if cond_bo and cond_fu:
+            return True, fu["datetime"].strftime("%d-%m %H:%M")
+
     return False, None
 
 
 st.divider()
 stock_list = load_stock_universe("fno_stocks.csv")
-st.caption(f"एकूण स्कॅन होणारे F&O स्टॉक्स: {len(stock_list)}")
+st.caption(f"एकूण स्कॅन होणारे युनिक F&O स्टॉक्स: {len(stock_list)}")
 
 if st.button("🚀 स्कॅन सुरू करा (Run Screener)"):
     current_store = load_store()
@@ -289,6 +334,7 @@ if st.button("🚀 स्कॅन सुरू करा (Run Screener)"):
         matches = []
         progress = st.progress(0)
         status_text = st.empty()
+        is_full_day = scan_mode.startswith("संपूर्ण")
 
         for idx, (fyers_symbol, short_name, sector) in enumerate(stock_list):
             status_text.text(f"स्कॅनिंग: {short_name} ({idx + 1}/{len(stock_list)})")
@@ -296,15 +342,17 @@ if st.button("🚀 स्कॅन सुरू करा (Run Screener)"):
                 df_d = get_candles(fyers, fyers_symbol, "D", 60)
                 df_5m = get_candles(fyers, fyers_symbol, "5", 7)
                 if not df_d.empty and not df_5m.empty:
-                    daily_ok, rel_vol = check_daily_setup(df_d)
-                    intraday_ok, trig_time = check_5min_followup(df_5m)
+                    daily_ok, rel_vol, range_pct = check_daily_setup(df_d, max_range_pct, min_vol_mult)
+                    intraday_ok, trig_time = check_5min_followup(df_5m, full_day=is_full_day)
                     if daily_ok and intraday_ok:
                         matches.append({
                             "Stock": short_name,
                             "Sector": sector,
-                            "Time": trig_time,
+                            "Breakout_Time": trig_time,
                             "LTP": round(df_5m["close"].iloc[-1], 2),
-                            "1D_Vol": f"{rel_vol}x"
+                            "15D_Range%": f"{range_pct}%",
+                            "1D_Vol": f"{rel_vol}x",
+                            "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
                         })
                 time.sleep(0.15)
             except Exception:
@@ -313,7 +361,24 @@ if st.button("🚀 स्कॅन सुरू करा (Run Screener)"):
 
         status_text.text("स्कॅनिंग पूर्ण झाले.")
         if matches:
-            st.success(f"एकूण {len(matches)} स्टॉक्स सापडले!")
-            st.dataframe(pd.DataFrame(matches), use_container_width=True)
+            st.success(f"🎉 एकूण {len(matches)} स्टॉक्स सापडले!")
+            df_res = pd.DataFrame(matches)
+            st.dataframe(
+                df_res,
+                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.subheader("📰 जुळलेल्या स्टॉक्सच्या ताज्या बातम्या (News)")
+            for item in matches:
+                sym = item["Stock"]
+                with st.expander(f"📌 {sym} ({item['Sector']}) - ₹{item['LTP']} | Vol: {item['1D_Vol']}", expanded=True):
+                    news_items = fetch_stock_news(sym)
+                    if news_items:
+                        for title, link in news_items:
+                            st.markdown(f"- [{title}]({link})")
+                    else:
+                        st.caption("या स्टॉकसाठी लगेचची मोठी बातमी सापडली नाही.")
         else:
-            st.info("सध्या सर्व अटी पूर्ण करणारा कोणताही स्टॉक सापडला नाही.")
+            st.info("सध्या दिलेल्या फिल्टरनुसार कोणताही स्टॉक सापडला नाही. वरचे स्लाइडर्स थोडे सैल करून पुन्हा तपासा.")
