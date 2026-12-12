@@ -461,8 +461,12 @@ with tab1:
                     time.sleep(0.15)
                 except Exception:
                     pass
-                     progress.progress((idx + 1) / len(stock_list))
-                    
+                                         "Published_IST": news_items[0]["published"],
+                    "English_News": news_items[0]["eng_link"],
+                    "Marathi_News": news_items[0]["mar_link"],
+                    "All_News": news_items
+                })
+                                progress.progress((idx + 1) / len(stock_list))
 
             status_text.text("स्कॅनिंग पूर्ण झाले.")
 
@@ -572,4 +576,4 @@ with tab2:
                         )
         else:
             st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
-        
+            
