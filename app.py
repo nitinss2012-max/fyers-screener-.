@@ -291,7 +291,6 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     prev_10_high = df_daily["high"].iloc[-11:-1].max()
     prev_10_low = df_daily["low"].iloc[-11:-1].min()
 
-    # Bullish Patterns
     if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.55):
         return "Bullish", "Bullish Engulfing", rel_vol
     if (lower_wick >= body * 2.0) and (upper_wick <= body * 0.4) and (cl1 >= o1):
@@ -299,7 +298,6 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     if (cl1 > o1) and (body_ratio >= 0.72) and (cl1 > prev_10_high or cl1 > h0):
         return "Bullish", "Strong Bullish Breakout", rel_vol
 
-    # Bearish Patterns
     if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.55):
         return "Bearish", "Bearish Engulfing", rel_vol
     if (upper_wick >= body * 2.0) and (lower_wick <= body * 0.4) and (cl1 <= o1):
@@ -308,6 +306,39 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
         return "Bearish", "Strong Bearish Breakdown", rel_vol
 
     return None, None, rel_vol
+
+
+def check_first_15m_to_next_5m(df_15m, df_5m, bias):
+    """
+    इंट्रा-डे मध्ये पहिल्या १५ मिनिटांची कॅन्डल (09:15) क्लोज झाल्यानंतर
+    पुढच्या ५ मिनिटांची कॅन्डल (09:30–09:35) क्लोज होताना Bullish/Bearish कन्फर्मेशन तपासणे.
+    """
+    if df_15m.empty or df_5m.empty or bias not in ("Bullish", "Bearish"):
+        return False, None
+
+    last_day = df_15m["datetime"].dt.date.iloc[-1]
+    d15_day = df_15m[df_15m["datetime"].dt.date == last_day]
+    d5_day = df_5m[df_5m["datetime"].dt.date == last_day]
+
+    if d15_day.empty or d5_day.empty:
+        return False, None
+
+    c15 = d15_day.iloc[0]
+    after_930 = d5_day[d5_day["datetime"].dt.strftime("%H:%M") >= "09:30"]
+    if after_930.empty:
+        return False, None
+
+    c5_next = after_930.iloc[0]
+
+    if bias == "Bullish":
+        ok = (c15["close"] >= c15["open"]) and (c5_next["close"] > c15["high"]) and (c5_next["close"] > c5_next["open"])
+    else:
+        ok = (c15["close"] <= c15["open"]) and (c5_next["close"] < c15["low"]) and (c5_next["close"] < c5_next["open"])
+
+    if ok:
+        info = f"{last_day.strftime('%d-%m')} | 15m Cl: {round(c15['close'], 2)} -> 5m(09:35) Cl: {round(c5_next['close'], 2)}"
+        return True, info
+    return False, None
 
 
 def check_5min_confirmation(df_5m, bias, full_day=True):
@@ -351,7 +382,7 @@ stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
 tab1, tab2 = st.tabs([
-    "🕯️ 1D Candlestick + 5m Confirmation",
+    "🕯️ 1D Candlestick + 15m→5m Confirmation",
     "📰 शनिवार-रविवार न्यूज (सोमवारचा Bullish/Bearish अंदाज)"
 ])
 
@@ -374,6 +405,8 @@ with tab1:
         else:
             fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
             matches = []
+            bullish_15_to_5 = []
+            bearish_15_to_5 = []
             progress = st.progress(0)
             status_text = st.empty()
             is_full_day = scan_mode.startswith("संपूर्ण")
@@ -383,32 +416,86 @@ with tab1:
                 try:
                     df_d = get_candles(fyers, fyers_symbol, "D", 45)
                     df_5m = get_candles(fyers, fyers_symbol, "5", 7)
+                    df_15m = get_candles(fyers, fyers_symbol, "15", 7)
+
                     if not df_d.empty and not df_5m.empty:
                         bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                         if bias:
-                            if bias_filter == "फक्त Bullish" and bias != "Bullish":
-                                pass
-                            elif bias_filter == "फक्त Bearish" and bias != "Bearish":
-                                pass
-                            else:
+                            allowed = (
+                                bias_filter == "दोन्ही (Bullish & Bearish)"
+                                or (bias_filter == "फक्त Bullish" and bias == "Bullish")
+                                or (bias_filter == "फक्त Bearish" and bias == "Bearish")
+                            )
+                            if allowed:
+                                sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
+                                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+
                                 confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=is_full_day)
                                 if confirmed:
                                     matches.append({
-                                        "Signal": "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish",
+                                        "Signal": sig_label,
                                         "Stock": short_name,
                                         "Sector": sector,
                                         "1D_Pattern": pattern_name,
                                         "5m_Confirm_Time": trig_time,
                                         "LTP": round(df_5m["close"].iloc[-1], 2),
                                         "1D_Vol": f"{rel_vol}x",
-                                        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+                                        "Chart": tv_url
                                     })
+
+                                op_ok, op_info = check_first_15m_to_next_5m(df_15m, df_5m, bias)
+                                if op_ok:
+                                    row_item = {
+                                        "Stock": short_name,
+                                        "Sector": sector,
+                                        "1D_Pattern": pattern_name,
+                                        "15m_to_5m_Close": op_info,
+                                        "LTP": round(df_5m["close"].iloc[-1], 2),
+                                        "1D_Vol": f"{rel_vol}x",
+                                        "Chart": tv_url
+                                    }
+                                    if bias == "Bullish":
+                                        bullish_15_to_5.append(row_item)
+                                    else:
+                                        bearish_15_to_5.append(row_item)
                     time.sleep(0.15)
                 except Exception:
                     pass
-                progress.progress((idx + 1) / len(stock_list))
+                                progress.progress((idx + 1) / len(stock_list))
 
             status_text.text("स्कॅनिंग पूर्ण झाले.")
+
+            st.subheader("⏱️ इंट्रा-डे: पहिल्या 15m कॅन्डल क्लोज नंतर पुढच्या 5m कॅन्डल क्लोज झालेले स्टॉक्स")
+            col_b, col_s = st.columns(2)
+
+            with col_b:
+                st.markdown("### 🟢 Bullish स्टॉक्सची यादी")
+                if bullish_15_to_5:
+                    st.success(f"एकूण {len(bullish_15_to_5)} Bullish स्टॉक्स")
+                    st.dataframe(
+                        pd.DataFrame(bullish_15_to_5),
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
+
+            with col_s:
+                st.markdown("### 🔴 Bearish स्टॉक्सची यादी")
+                if bearish_15_to_5:
+                    st.error(f"एकूण {len(bearish_15_to_5)} Bearish स्टॉक्स")
+                    st.dataframe(
+                        pd.DataFrame(bearish_15_to_5),
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
+
+            st.divider()
+            st.subheader("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
             if matches:
                 st.success(f"🎉 एकूण {len(matches)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
                 st.dataframe(
@@ -455,4 +542,33 @@ with tab2:
                     "Marathi_News": news_items[0]["mar_link"],
                     "All_News": news_items
                 })
-            progress_n.progress
+            progress_n.progress((idx + 1) / len(target_stocks))
+
+        status_n.text("शनिवार-रविवार बातम्यांचे विश्लेषण पूर्ण झाले.")
+        if weekend_hits:
+            st.success(f"📌 शनिवार-रविवारच्या बातम्या असलेले {len(weekend_hits)} F&O स्टॉक्स सापडले!")
+            summary_df = pd.DataFrame(weekend_hits)[[
+                "Monday_Outlook", "Stock", "Sector", "Source", "Published_IST",
+                "Top_Weekend_Headline", "English_News", "Marathi_News"
+            ]]
+            st.dataframe(
+                summary_df,
+                column_config={
+                    "English_News": st.column_config.LinkColumn("English बातमी", display_text="Read Full (EN)"),
+                    "Marathi_News": st.column_config.LinkColumn("मराठी बातमी", display_text="मराठीत वाचा (MR)")
+                },
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.subheader("सविस्तर बातम्या (English & मराठी लिंकसह)")
+            for item in weekend_hits:
+                with st.expander(f"{item['Monday_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=True):
+                    for n in item["All_News"]:
+                        st.markdown(
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
+                            f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
+                        )
+        else:
+            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
+        
