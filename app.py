@@ -461,7 +461,8 @@ with tab1:
                     time.sleep(0.15)
                 except Exception:
                     pass
-                                progress.progress((idx + 1) / len(stock_list))
+                     progress.progress((idx + 1) / len(stock_list))
+                    
 
             status_text.text("स्कॅनिंग पूर्ण झाले.")
 
