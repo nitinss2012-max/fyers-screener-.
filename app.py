@@ -1,19 +1,18 @@
-import concurrent.futures
-import email.utils
 import json
 import os
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlparse
 import pandas as pd
 import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
-st.set_page_config(page_title="Fyers F&O Screener & Weekend News", layout="wide")
-st.title("📈 Fyers F&O Breakout Screener & Weekend News Radar")
+st.set_page_config(page_title="Fyers F&O Candlestick & Weekend News Screener", layout="wide")
+st.title("📈 Fyers Candlestick Pattern & Weekend News Screener (F&O)")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
@@ -98,19 +97,17 @@ FNO_FALLBACK = [
 ]
 
 BULLISH_WORDS = [
-    "order win", "wins order", "bagged", "bags order", "contract", "approval", "usfda",
-    "dividend", "bonus", "buyback", "upgrade", "outperform", "buy rating", "target price raised",
-    "profit jumps", "profit surges", "net profit up", "revenue up", "expansion", "acquisition",
-    "acquires", "joint venture", "partnership", "record high", "stake buy", "nod for", "clearance",
-    "launch", "commissioned", "new plant", "investment", "mou signed"
+    "order", "wins", "won", "bagged", "profit", "surge", "jump", "approval", "approved",
+    "usfda", "dividend", "bonus", "buyback", "upgrade", "target raised", "outperform",
+    "buy rating", "partnership", "contract", "acquisition", "acquire", "expansion", "strong",
+    "record", "growth", "rises", "gains", "stake buy", "relief", "clearance"
 ]
 
 BEARISH_WORDS = [
-    "sebi", "penalty", "fine", "raid", "ed ", "income tax", "tax demand", "notice",
-    "loss", "profit falls", "profit drops", "downgrade", "underperform", "sell rating",
-    "resigns", "resignation", "step down", "default", "recall", "ban", "suspended",
-    "investigation", "probe", "fire", "accident", "strike", "shutdown", "block deal",
-    "pledge", "fraud", "warning letter", "observation"
+    "loss", "fall", "falls", "drop", "plunge", "penalty", "fine", "raid", "sebi", "notice",
+    "downgrade", "cut", "sell rating", "fraud", "default", "resign", "resignation",
+    "probe", "investigation", "recall", "warning", "weak", "slump", "decline", "fire",
+    "ban", "suspend", "dispute", "tax demand", "show cause"
 ]
 
 
@@ -157,91 +154,125 @@ def extract_auth_code(raw_input):
     return text
 
 
-def classify_sentiment(headline):
-    h_low = headline.lower()
-    b_hits = [w for w in BULLISH_WORDS if w in h_low]
-    s_hits = [w for w in BEARISH_WORDS if w in h_low]
-    if len(b_hits) > len(s_hits):
-        return "🟢 Bullish", ", ".join(b_hits[:2])
-    if len(s_hits) > len(b_hits):
-        return "🔴 Bearish", ", ".join(s_hits[:2])
-    return "🟡 Neutral / Watch", "General News"
-
-
-def get_weekend_window(now_ist):
-    """सध्याच्या किंवा सर्वात अलीकडच्या शनिवार-रविवारची तारीख श्रेणी काढणे"""
-    wd = now_ist.weekday()  # Mon=0 ... Sat=5, Sun=6
-    if wd == 5:
-        sat_date = now_ist.date()
-    elif wd == 6:
-        sat_date = (now_ist - timedelta(days=1)).date()
-    else:
-        days_since_sat = (wd + 2) % 7
-        sat_date = (now_ist - timedelta(days=days_since_sat)).date()
-    sun_date = sat_date + timedelta(days=1)
-    return sat_date, sun_date
-
-
-def fetch_weekend_news_for_stock(stock_tuple):
-    """एका स्टॉकसाठी फक्त शनिवार-रविवारच्या बातम्या आणि Bullish/Bearish अंदाज तपासणे"""
-    _, short_name, sector = stock_tuple
-    now_ist = datetime.now(IST)
-    sat_date, sun_date = get_weekend_window(now_ist)
-    results = []
-    try:
-        query = urllib.parse.quote(f'"{short_name}" NSE OR share OR stock')
-        url = f"https://news.google.com/rss/search?q={query}+when:3d&hl=en-IN&gl=IN&ceid=IN:en"
-        resp = requests.get(url, timeout=6)
-        if resp.status_code == 200:
-            root = ET.fromstring(resp.content)
-            for item in root.findall(".//item")[:5]:
-                title_el = item.find("title")
-                link_el = item.find("link")
-                pub_el = item.find("pubDate")
-                if title_el is None or link_el is None or pub_el is None:
-                    continue
-                pub_dt = email.utils.parsedate_to_datetime(pub_el.text).astimezone(IST)
-                if pub_dt.date() in (sat_date, sun_date):
-                    title_txt = title_el.text.strip()
-                    if short_name.lower() not in title_txt.lower():
-                        continue
-                    bias, trigger = classify_sentiment(title_txt)
-                    day_label = "शनिवार (Sat)" if pub_dt.weekday() == 5 else "रविवार (Sun)"
-                    results.append({
-                        "Stock": short_name,
-                        "Sector": sector,
-                        "Monday_Bias": bias,
-                        "Day_Time": f"{day_label} {pub_dt.strftime('%H:%M')}",
-                        "Trigger": trigger,
-                        "Headline": title_txt,
-                        "Link": link_el.text.strip(),
-                        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-                    })
-                    break  # प्रत्येक स्टॉकची सर्वात महत्त्वाची ताजी वीकेंड बातमी घेणे
-    except Exception:
-        pass
-    return results
+def classify_headline_sentiment(headline):
+    """बातमीच्या शीर्षकावरून Bullish / Bearish / Neutral वर्गीकरण"""
+    low = headline.lower()
+    b_score = sum(1 for w in BULLISH_WORDS if w in low)
+    s_score = sum(1 for w in BEARISH_WORDS if w in low)
+    if b_score > s_score:
+        return "🟢 Bullish", b_score - s_score
+    elif s_score > b_score:
+        return "🔴 Bearish", s_score - b_score
+    return "⚪ Neutral", 0
 
 
 @st.cache_data(ttl=1800)
-def fetch_stock_news(symbol_name):
+def fetch_stock_news(symbol_name, weekend_only=False):
+    """Google News RSS मधून ताज्या किंवा शनिवार-रविवारच्या बातम्या मिळवणे"""
     try:
         query = urllib.parse.quote(f"{symbol_name} share price NSE stock news")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
         resp = requests.get(url, timeout=5)
         if resp.status_code == 200:
             root = ET.fromstring(resp.content)
-            items = root.findall(".//item")[:2]
+            items = root.findall(".//item")[:6]
+            now_ist = datetime.now(IST)
+            # या आठवड्याचा शनिवार (weekday 5) आणि रविवार (weekday 6) काढा
+            days_since_sat = (now_ist.weekday() - 5) % 7
+            sat_start = (now_ist - timedelta(days=days_since_sat)).replace(hour=0, minute=0, second=0, microsecond=0)
+            sun_end = sat_start + timedelta(days=2)
+
             news_list = []
             for item in items:
                 title = item.find("title").text if item.find("title") is not None else ""
                 link = item.find("link").text if item.find("link") is not None else ""
-                if title and link:
-                    news_list.append((title, link))
+                pub_raw = item.find("pubDate").text if item.find("pubDate") is not None else ""
+                if not (title and link):
+                    continue
+
+                pub_ist = None
+                pub_label = ""
+                if pub_raw:
+                    try:
+                        pub_dt = parsedate_to_datetime(pub_raw)
+                        pub_ist = pub_dt.astimezone(IST)
+                        day_name = "शनिवार" if pub_ist.weekday() == 5 else ("रविवार" if pub_ist.weekday() == 6 else pub_ist.strftime("%a"))
+                        pub_label = f"{day_name}, {pub_ist.strftime('%d-%m %H:%M')}"
+                    except Exception:
+                        pass
+
+                if weekend_only:
+                    if pub_ist is None or not (sat_start <= pub_ist <= sun_end):
+                        continue
+
+                sentiment, score = classify_headline_sentiment(title)
+                news_list.append({
+                    "title": title,
+                    "link": link,
+                    "published": pub_label,
+                    "sentiment": sentiment,
+                    "score": score
+                })
+                if len(news_list) >= 3:
+                    break
             return news_list
     except Exception:
         pass
     return []
+
+
+store = load_store()
+today_str = datetime.now(IST).strftime("%Y-%m-%d")
+is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
+
+if is_today_valid:
+    st.success(f"✅ आजचा ({today_str}) Access Token सक्रिय आहे!")
+else:
+    st.warning("⚠️ आजचा Access Token तयार नाही. खालील १-क्लिक लॉगिन लिंकवरून टोकन जनरेट करा:")
+
+with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_today_valid):
+    client_id = st.text_input("Fyers App ID (Client ID)", value=store["client_id"], type="password")
+    secret_key = st.text_input("Fyers Secret Key", value=store["secret_key"], type="password")
+    redirect_uri = st.text_input("Redirect URI", value=store["redirect_uri"] or DEFAULT_REDIRECT_URI)
+
+    if st.button("💾 API माहिती सेव्ह करा"):
+        save_store(client_id, secret_key, redirect_uri, store["access_token"], store["token_date"])
+        st.success("API माहिती सेव्ह झाली!")
+        st.rerun()
+
+    if client_id.strip() and secret_key.strip():
+        try:
+            session = fyersModel.SessionModel(
+                client_id=client_id.strip(),
+                secret_key=secret_key.strip(),
+                redirect_uri=redirect_uri.strip(),
+                response_type="code",
+                grant_type="authorization_code"
+            )
+            login_url = session.generate_authcode()
+            st.markdown(f"### 👉 [पायरी १: येथे क्लिक करून Fyers मध्ये लॉगिन करा]({login_url})")
+            st.caption("लॉगिन झाल्यावर ब्राउझरमध्ये उघडलेल्या पेजची संपूर्ण लिंक (URL) कॉपी करा आणि खाली पेस्ट करा.")
+
+            redirect_or_code = st.text_input("पायरी २: लॉगिननंतरची संपूर्ण Redirect URL (किंवा auth_code) येथे पेस्ट करा")
+
+            if st.button("⚡ Access Token Automatic मिळवा आणि सेव्ह करा"):
+                if not redirect_or_code.strip():
+                    st.error("कृपया लॉगिननंतरची Redirect URL किंवा auth_code पेस्ट करा.")
+                else:
+                    clean_code = extract_auth_code(redirect_or_code)
+                    session.set_token(clean_code)
+                    res = session.generate_token()
+                    new_token = res.get("access_token", "")
+                    if new_token:
+                        save_store(client_id, secret_key, redirect_uri, new_token, today_str)
+                        st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
+                        st.rerun()
+                    else:
+                        st.error(f"टोकन मिळाला नाही. Fyers प्रतिसाद: {res}")
+        except Exception as e:
+            st.error(f"लॉगिन लिंक तयार करताना एरर: {e}")
+    else:
+        st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
 
 
 def load_stock_universe(csv_path="fno_stocks.csv"):
@@ -284,28 +315,69 @@ def get_candles(fyers, symbol, resolution, days_back):
     return pd.DataFrame()
 
 
-def check_daily_setup(df_daily, range_limit, vol_mult):
-    if len(df_daily) < 25:
-        return False, 0.0, 0.0
-    recent_15 = df_daily.iloc[-16:-1]
-    high_15 = recent_15["high"].max()
-    low_15 = recent_15["low"].min()
-    if low_15 <= 0:
-        return False, 0.0, 0.0
-    range_pct = round(((high_15 - low_15) / low_15) * 100, 2)
+def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
+    """
+    मागील 1-Day कॅन्डलवर Bullish किंवा Bearish कॅन्डलस्टिक पॅटर्न ओळखणे:
+    - Bullish: Bullish Engulfing, Hammer, Strong Bullish Marubozu / Breakout
+    - Bearish: Bearish Engulfing, Shooting Star, Strong Bearish Marubozu / Breakdown
+    """
+    if len(df_daily) < 22:
+        return None, None, 0.0
+
+    # मागील पूर्ण झालेली किंवा सक्रिय कॅन्डल (c1) आणि तिच्या आधीची कॅन्डल (c0)
+    c0 = df_daily.iloc[-2]
+    c1 = df_daily.iloc[-1]
     avg_vol_20 = df_daily["volume"].iloc[-21:-1].mean()
-    latest_vol = df_daily["volume"].iloc[-1]
-    latest_close = df_daily["close"].iloc[-1]
+    rel_vol = round(c1["volume"] / avg_vol_20, 2) if avg_vol_20 > 0 else 0.0
 
-    is_tight_range = range_pct <= range_limit
-    is_breakout = latest_close > high_15
-    is_vol_spike = avg_vol_20 > 0 and latest_vol >= (avg_vol_20 * vol_mult)
-    rel_vol = round(latest_vol / avg_vol_20, 2) if avg_vol_20 > 0 else 0.0
-    return (is_tight_range and is_breakout and is_vol_spike), rel_vol, range_pct
+    if rel_vol < min_vol_mult:
+        return None, None, rel_vol
+
+    o0, h0, l0, cl0 = c0["open"], c0["high"], c0["low"], c0["close"]
+    o1, h1, l1, cl1 = c1["open"], c1["high"], c1["low"], c1["close"]
+
+    total_range = h1 - l1
+    if total_range <= 0:
+        return None, None, rel_vol
+
+    body = abs(cl1 - o1)
+    upper_wick = h1 - max(o1, cl1)
+    lower_wick = min(o1, cl1) - l1
+    body_ratio = body / total_range
+
+    prev_10_high = df_daily["high"].iloc[-11:-1].max()
+    prev_10_low = df_daily["low"].iloc[-11:-1].min()
+
+    # --- BULLISH PATTERNS ---
+    is_bullish_engulfing = (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.55)
+    is_hammer = (lower_wick >= body * 2.0) and (upper_wick <= body * 0.4) and (cl1 >= o1)
+    is_bullish_marubozu = (cl1 > o1) and (body_ratio >= 0.72) and (cl1 > prev_10_high or cl1 > h0)
+
+    if is_bullish_engulfing:
+        return "Bullish", "Bullish Engulfing", rel_vol
+    if is_hammer:
+        return "Bullish", "Hammer", rel_vol
+    if is_bullish_marubozu:
+        return "Bullish", "Strong Bullish Breakout", rel_vol
+
+    # --- BEARISH PATTERNS ---
+    is_bearish_engulfing = (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.55)
+    is_shooting_star = (upper_wick >= body * 2.0) and (lower_wick <= body * 0.4) and (cl1 <= o1)
+    is_bearish_marubozu = (cl1 < o1) and (body_ratio >= 0.72) and (cl1 < prev_10_low or cl1 < l0)
+
+    if is_bearish_engulfing:
+        return "Bearish", "Bearish Engulfing", rel_vol
+    if is_shooting_star:
+        return "Bearish", "Shooting Star", rel_vol
+    if is_bearish_marubozu:
+        return "Bearish", "Strong Bearish Breakdown", rel_vol
+
+    return None, None, rel_vol
 
 
-def check_5min_followup(df_5m, full_day=True):
-    if len(df_5m) < 15:
+def check_5min_confirmation(df_5m, bias, full_day=True):
+    """5-Minute चार्टवर Bullish किंवा Bearish कन्फर्मेशन व फॉलो-अप तपासणे"""
+    if len(df_5m) < 15 or bias not in ("Bullish", "Bearish"):
         return False, None
 
     if not full_day:
@@ -317,90 +389,14 @@ def check_5min_followup(df_5m, full_day=True):
         indices = [i for i in day_indices if 10 <= i <= len(df_5m) - 2]
 
     for i in reversed(indices):
-        prev_resistance = df_5m["high"].iloc[i - 10:i].max()
-        avg_5m_vol = df_5m["volume"].iloc[i - 10:i].mean()
-        bo = df_5m.iloc[i]
-        fu = df_5m.iloc[i + 1]
+        window = df_5m.iloc[i - 10:i]
+        avg_5m_vol = window["volume"].mean()
+        c_trig = df_5m.iloc[i]
+        c_follow = df_5m.iloc[i + 1]
 
-        cond_bo = (
-            bo["close"] > prev_resistance
-            and bo["close"] > bo["open"]
-            and (avg_5m_vol == 0 or bo["volume"] > avg_5m_vol * 1.4)
-        )
-        cond_fu = (
-            fu["close"] >= bo["close"]
-            and (avg_5m_vol == 0 or fu["volume"] > avg_5m_vol * 1.0)
-        )
-        if cond_bo and cond_fu:
-            return True, fu["datetime"].strftime("%d-%m %H:%M")
-
-    return False, None
-
-
-stock_list = load_stock_universe("fno_stocks.csv")
-
-tab_weekend, tab_technical = st.tabs([
-    "📅 शनिवार-रविवार न्यूज (Monday Bullish/Bearish)",
-    "📊 Fyers Technical Breakout Screener"
-])
-
-# ==========================================
-# TAB 1: शनिवार-रविवार बातम्या आणि सोमवारचा अंदाज
-# ==========================================
-with tab_weekend:
-    sat_d, sun_d = get_weekend_window(datetime.now(IST))
-    st.subheader(f"🗓️ वीकेंड न्यूज स्कॅनर ({sat_d.strftime('%d-%b')} शनिवार ते {sun_d.strftime('%d-%b')} रविवार)")
-    st.caption("हा स्कॅनर Fyers टोकनशिवाय चालतो आणि शनिवार-रविवारी बातम्यांमध्ये आलेल्या F&O स्टॉक्सचा सोमवारचा संभाव्य कल (Bullish/Bearish) दाखवतो.")
-
-    filter_bias = st.radio(
-        "फिल्टर निवडा:",
-        ["सर्व बातम्या (All)", "🟢 फक्त Bullish", "🔴 फक्त Bearish"],
-        horizontal=True
-    )
-
-    if st.button("🔍 वीकेंड बातम्या स्कॅन करा (Scan Weekend News)"):
-        news_matches = []
-        prog_bar = st.progress(0)
-        info_txt = st.empty()
-        info_txt.text("सर्व F&O स्टॉक्सच्या शनिवार-रविवारच्या बातम्या तपासत आहे...")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
-            futures = {executor.submit(fetch_weekend_news_for_stock, stk): stk for stk in stock_list}
-            done_count = 0
-            for fut in concurrent.futures.as_completed(futures):
-                done_count += 1
-                res_items = fut.result()
-                if res_items:
-                    news_matches.extend(res_items)
-                if done_count % 10 == 0 or done_count == len(stock_list):
-                    prog_bar.progress(done_count / len(stock_list))
-
-        info_txt.text("वीकेंड बातम्यांचे स्कॅनिंग पूर्ण झाले!")
-
-        if filter_bias == "🟢 फक्त Bullish":
-            news_matches = [m for m in news_matches if "Bullish" in m["Monday_Bias"]]
-        elif filter_bias == "🔴 फक्त Bearish":
-            news_matches = [m for m in news_matches if "Bearish" in m["Monday_Bias"]]
-
-        if news_matches:
-            # Bullish आणि Bearish आधी दाखवण्यासाठी क्रमवारी
-            priority = {"🟢 Bullish": 0, "🔴 Bearish": 1, "🟡 Neutral / Watch": 2}
-            news_matches.sort(key=lambda x: priority.get(x["Monday_Bias"], 3))
-
-            st.success(f"शनिवार-रविवारच्या बातम्यांमध्ये एकूण {len(news_matches)} F&O स्टॉक्स सापडले!")
-            df_news = pd.DataFrame(news_matches)
-            st.dataframe(
-                df_news[["Stock", "Sector", "Monday_Bias", "Day_Time", "Trigger", "Headline", "Link", "Chart"]],
-                column_config={
-                    "Link": st.column_config.LinkColumn("बातमी वाचा", display_text="Read News"),
-                    "Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart"),
-                },
-                use_container_width=True,
-                hide_index=True
-            )
-        else:
-            st.info("सध्या निवडलेल्या कालावधीत/फिल्टरमध्ये कोणतीही मोठी वीकेंड बातमी सापडली नाही.")
-
-# ==========================================
-# TAB 2: Fyers Technical Breakout Screener
-# =======
+        if bias == "Bullish":
+            res_level = window["high"].max()
+            cond_1 = (
+                c_trig["close"] > res_level
+                and c_trig["close"] > c_trig["open"]
+  
