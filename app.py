@@ -107,7 +107,7 @@ def save_token_to_file(cid, tok):
 saved_cid, saved_token = load_saved_token()
 
 with st.expander("🔑 Token Settings (एकदा सेव्ह केल्यावर पुन्हा टाकावे लागणार नाही)", expanded=not bool(saved_token)):
-    client_id = st.text_input("Fyers App ID (Client ID)", value=saved_cid)
+    client_id = st.text_input("Fyers App ID (Client ID)", value=saved_cid, type="password")
     access_token = st.text_input("Access Token", value=saved_token, type="password")
     if st.button("💾 Token सेव्ह करा"):
         save_token_to_file(client_id, access_token)
