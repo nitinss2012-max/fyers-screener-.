@@ -1,3 +1,5 @@
+import concurrent.futures
+import email.utils
 import json
 import os
 import time
@@ -10,8 +12,8 @@ import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
-st.set_page_config(page_title="Fyers 218 F&O Screener", layout="wide")
-st.title("📈 Fyers Breakout & Follow-up Screener (F&O)")
+st.set_page_config(page_title="Fyers F&O Screener & Weekend News", layout="wide")
+st.title("📈 Fyers F&O Breakout Screener & Weekend News Radar")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
@@ -95,6 +97,22 @@ FNO_FALLBACK = [
     ("ZYDUSLIFE", "Healthcare")
 ]
 
+BULLISH_WORDS = [
+    "order win", "wins order", "bagged", "bags order", "contract", "approval", "usfda",
+    "dividend", "bonus", "buyback", "upgrade", "outperform", "buy rating", "target price raised",
+    "profit jumps", "profit surges", "net profit up", "revenue up", "expansion", "acquisition",
+    "acquires", "joint venture", "partnership", "record high", "stake buy", "nod for", "clearance",
+    "launch", "commissioned", "new plant", "investment", "mou signed"
+]
+
+BEARISH_WORDS = [
+    "sebi", "penalty", "fine", "raid", "ed ", "income tax", "tax demand", "notice",
+    "loss", "profit falls", "profit drops", "downgrade", "underperform", "sell rating",
+    "resigns", "resignation", "step down", "default", "recall", "ban", "suspended",
+    "investigation", "probe", "fire", "accident", "strike", "shutdown", "block deal",
+    "pledge", "fraud", "warning letter", "observation"
+]
+
 
 def load_store():
     data = {
@@ -139,9 +157,74 @@ def extract_auth_code(raw_input):
     return text
 
 
+def classify_sentiment(headline):
+    h_low = headline.lower()
+    b_hits = [w for w in BULLISH_WORDS if w in h_low]
+    s_hits = [w for w in BEARISH_WORDS if w in h_low]
+    if len(b_hits) > len(s_hits):
+        return "🟢 Bullish", ", ".join(b_hits[:2])
+    if len(s_hits) > len(b_hits):
+        return "🔴 Bearish", ", ".join(s_hits[:2])
+    return "🟡 Neutral / Watch", "General News"
+
+
+def get_weekend_window(now_ist):
+    """सध्याच्या किंवा सर्वात अलीकडच्या शनिवार-रविवारची तारीख श्रेणी काढणे"""
+    wd = now_ist.weekday()  # Mon=0 ... Sat=5, Sun=6
+    if wd == 5:
+        sat_date = now_ist.date()
+    elif wd == 6:
+        sat_date = (now_ist - timedelta(days=1)).date()
+    else:
+        days_since_sat = (wd + 2) % 7
+        sat_date = (now_ist - timedelta(days=days_since_sat)).date()
+    sun_date = sat_date + timedelta(days=1)
+    return sat_date, sun_date
+
+
+def fetch_weekend_news_for_stock(stock_tuple):
+    """एका स्टॉकसाठी फक्त शनिवार-रविवारच्या बातम्या आणि Bullish/Bearish अंदाज तपासणे"""
+    _, short_name, sector = stock_tuple
+    now_ist = datetime.now(IST)
+    sat_date, sun_date = get_weekend_window(now_ist)
+    results = []
+    try:
+        query = urllib.parse.quote(f'"{short_name}" NSE OR share OR stock')
+        url = f"https://news.google.com/rss/search?q={query}+when:3d&hl=en-IN&gl=IN&ceid=IN:en"
+        resp = requests.get(url, timeout=6)
+        if resp.status_code == 200:
+            root = ET.fromstring(resp.content)
+            for item in root.findall(".//item")[:5]:
+                title_el = item.find("title")
+                link_el = item.find("link")
+                pub_el = item.find("pubDate")
+                if title_el is None or link_el is None or pub_el is None:
+                    continue
+                pub_dt = email.utils.parsedate_to_datetime(pub_el.text).astimezone(IST)
+                if pub_dt.date() in (sat_date, sun_date):
+                    title_txt = title_el.text.strip()
+                    if short_name.lower() not in title_txt.lower():
+                        continue
+                    bias, trigger = classify_sentiment(title_txt)
+                    day_label = "शनिवार (Sat)" if pub_dt.weekday() == 5 else "रविवार (Sun)"
+                    results.append({
+                        "Stock": short_name,
+                        "Sector": sector,
+                        "Monday_Bias": bias,
+                        "Day_Time": f"{day_label} {pub_dt.strftime('%H:%M')}",
+                        "Trigger": trigger,
+                        "Headline": title_txt,
+                        "Link": link_el.text.strip(),
+                        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+                    })
+                    break  # प्रत्येक स्टॉकची सर्वात महत्त्वाची ताजी वीकेंड बातमी घेणे
+    except Exception:
+        pass
+    return results
+
+
 @st.cache_data(ttl=1800)
 def fetch_stock_news(symbol_name):
-    """Google News RSS मधून स्टॉकच्या ताज्या २ बातम्या मिळवणे"""
     try:
         query = urllib.parse.quote(f"{symbol_name} share price NSE stock news")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -159,70 +242,6 @@ def fetch_stock_news(symbol_name):
     except Exception:
         pass
     return []
-
-
-store = load_store()
-today_str = datetime.now(IST).strftime("%Y-%m-%d")
-is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
-
-if is_today_valid:
-    st.success(f"✅ आजचा ({today_str}) Access Token सक्रिय आहे! थेट स्कॅन सुरू करा.")
-else:
-    st.warning("⚠️ आजचा Access Token तयार नाही. खालील १-क्लिक लॉगिन लिंकवरून टोकन जनरेट करा:")
-
-with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_today_valid):
-    client_id = st.text_input("Fyers App ID (Client ID)", value=store["client_id"], type="password")
-    secret_key = st.text_input("Fyers Secret Key", value=store["secret_key"], type="password")
-    redirect_uri = st.text_input("Redirect URI", value=store["redirect_uri"] or DEFAULT_REDIRECT_URI)
-
-    if st.button("💾 API माहिती सेव्ह करा"):
-        save_store(client_id, secret_key, redirect_uri, store["access_token"], store["token_date"])
-        st.success("API माहिती सेव्ह झाली!")
-        st.rerun()
-
-    if client_id.strip() and secret_key.strip():
-        try:
-            session = fyersModel.SessionModel(
-                client_id=client_id.strip(),
-                secret_key=secret_key.strip(),
-                redirect_uri=redirect_uri.strip(),
-                response_type="code",
-                grant_type="authorization_code"
-            )
-            login_url = session.generate_authcode()
-            st.markdown(f"### 👉 [पायरी १: येथे क्लिक करून Fyers मध्ये लॉगिन करा]({login_url})")
-            st.caption("लॉगिन झाल्यावर ब्राउझरमध्ये उघडलेल्या पेजची संपूर्ण लिंक (URL) कॉपी करा आणि खाली पेस्ट करा.")
-
-            redirect_or_code = st.text_input("पायरी २: लॉगिननंतरची संपूर्ण Redirect URL (किंवा auth_code) येथे पेस्ट करा")
-
-            if st.button("⚡ Access Token Automatic मिळवा आणि सेव्ह करा"):
-                if not redirect_or_code.strip():
-                    st.error("कृपया लॉगिननंतरची Redirect URL किंवा auth_code पेस्ट करा.")
-                else:
-                    clean_code = extract_auth_code(redirect_or_code)
-                    session.set_token(clean_code)
-                    res = session.generate_token()
-                    new_token = res.get("access_token", "")
-                    if new_token:
-                        save_store(client_id, secret_key, redirect_uri, new_token, today_str)
-                        st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
-                        st.rerun()
-                    else:
-                        st.error(f"टोकन मिळाला नाही. Fyers प्रतिसाद: {res}")
-        except Exception as e:
-            st.error(f"लॉगिन लिंक तयार करताना एरर: {e}")
-    else:
-        st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
-
-# २. स्क्रीनर फिल्टर स्लाइडर्स
-with st.expander("⚙️ Screener Filters (निकष बदला)", expanded=True):
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        max_range_pct = st.slider("कमाल कन्सोलिडेशन रेंज (%)", min_value=4.0, max_value=15.0, value=9.0, step=0.5)
-    with col2:
-        min_vol_mult = st.slider("1D व्हॉल्यूम स्पाइक (सरासरीच्या पट)", min_value=1.2, max_value=3.0, value=1.5, step=0.1)
-    with col3:
-        scan_mode = st.selectbox("5m स्कॅन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live Latest)"])
 
 
 def load_stock_universe(csv_path="fno_stocks.csv"):
@@ -318,67 +337,70 @@ def check_5min_followup(df_5m, full_day=True):
     return False, None
 
 
-st.divider()
 stock_list = load_stock_universe("fno_stocks.csv")
-st.caption(f"एकूण स्कॅन होणारे युनिक F&O स्टॉक्स: {len(stock_list)}")
 
-if st.button("🚀 स्कॅन सुरू करा (Run Screener)"):
-    current_store = load_store()
-    active_token = current_store.get("access_token", "").strip()
-    active_cid = current_store.get("client_id", "").strip()
+tab_weekend, tab_technical = st.tabs([
+    "📅 शनिवार-रविवार न्यूज (Monday Bullish/Bearish)",
+    "📊 Fyers Technical Breakout Screener"
+])
 
-    if not active_token or not active_cid:
-        st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
-    else:
-        fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
-        matches = []
-        progress = st.progress(0)
-        status_text = st.empty()
-        is_full_day = scan_mode.startswith("संपूर्ण")
+# ==========================================
+# TAB 1: शनिवार-रविवार बातम्या आणि सोमवारचा अंदाज
+# ==========================================
+with tab_weekend:
+    sat_d, sun_d = get_weekend_window(datetime.now(IST))
+    st.subheader(f"🗓️ वीकेंड न्यूज स्कॅनर ({sat_d.strftime('%d-%b')} शनिवार ते {sun_d.strftime('%d-%b')} रविवार)")
+    st.caption("हा स्कॅनर Fyers टोकनशिवाय चालतो आणि शनिवार-रविवारी बातम्यांमध्ये आलेल्या F&O स्टॉक्सचा सोमवारचा संभाव्य कल (Bullish/Bearish) दाखवतो.")
 
-        for idx, (fyers_symbol, short_name, sector) in enumerate(stock_list):
-            status_text.text(f"स्कॅनिंग: {short_name} ({idx + 1}/{len(stock_list)})")
-            try:
-                df_d = get_candles(fyers, fyers_symbol, "D", 60)
-                df_5m = get_candles(fyers, fyers_symbol, "5", 7)
-                if not df_d.empty and not df_5m.empty:
-                    daily_ok, rel_vol, range_pct = check_daily_setup(df_d, max_range_pct, min_vol_mult)
-                    intraday_ok, trig_time = check_5min_followup(df_5m, full_day=is_full_day)
-                    if daily_ok and intraday_ok:
-                        matches.append({
-                            "Stock": short_name,
-                            "Sector": sector,
-                            "Breakout_Time": trig_time,
-                            "LTP": round(df_5m["close"].iloc[-1], 2),
-                            "15D_Range%": f"{range_pct}%",
-                            "1D_Vol": f"{rel_vol}x",
-                            "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-                        })
-                time.sleep(0.15)
-            except Exception:
-                pass
-            progress.progress((idx + 1) / len(stock_list))
+    filter_bias = st.radio(
+        "फिल्टर निवडा:",
+        ["सर्व बातम्या (All)", "🟢 फक्त Bullish", "🔴 फक्त Bearish"],
+        horizontal=True
+    )
 
-        status_text.text("स्कॅनिंग पूर्ण झाले.")
-        if matches:
-            st.success(f"🎉 एकूण {len(matches)} स्टॉक्स सापडले!")
-            df_res = pd.DataFrame(matches)
+    if st.button("🔍 वीकेंड बातम्या स्कॅन करा (Scan Weekend News)"):
+        news_matches = []
+        prog_bar = st.progress(0)
+        info_txt = st.empty()
+        info_txt.text("सर्व F&O स्टॉक्सच्या शनिवार-रविवारच्या बातम्या तपासत आहे...")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
+            futures = {executor.submit(fetch_weekend_news_for_stock, stk): stk for stk in stock_list}
+            done_count = 0
+            for fut in concurrent.futures.as_completed(futures):
+                done_count += 1
+                res_items = fut.result()
+                if res_items:
+                    news_matches.extend(res_items)
+                if done_count % 10 == 0 or done_count == len(stock_list):
+                    prog_bar.progress(done_count / len(stock_list))
+
+        info_txt.text("वीकेंड बातम्यांचे स्कॅनिंग पूर्ण झाले!")
+
+        if filter_bias == "🟢 फक्त Bullish":
+            news_matches = [m for m in news_matches if "Bullish" in m["Monday_Bias"]]
+        elif filter_bias == "🔴 फक्त Bearish":
+            news_matches = [m for m in news_matches if "Bearish" in m["Monday_Bias"]]
+
+        if news_matches:
+            # Bullish आणि Bearish आधी दाखवण्यासाठी क्रमवारी
+            priority = {"🟢 Bullish": 0, "🔴 Bearish": 1, "🟡 Neutral / Watch": 2}
+            news_matches.sort(key=lambda x: priority.get(x["Monday_Bias"], 3))
+
+            st.success(f"शनिवार-रविवारच्या बातम्यांमध्ये एकूण {len(news_matches)} F&O स्टॉक्स सापडले!")
+            df_news = pd.DataFrame(news_matches)
             st.dataframe(
-                df_res,
-                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                df_news[["Stock", "Sector", "Monday_Bias", "Day_Time", "Trigger", "Headline", "Link", "Chart"]],
+                column_config={
+                    "Link": st.column_config.LinkColumn("बातमी वाचा", display_text="Read News"),
+                    "Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart"),
+                },
                 use_container_width=True,
                 hide_index=True
             )
-
-            st.subheader("📰 जुळलेल्या स्टॉक्सच्या ताज्या बातम्या (News)")
-            for item in matches:
-                sym = item["Stock"]
-                with st.expander(f"📌 {sym} ({item['Sector']}) - ₹{item['LTP']} | Vol: {item['1D_Vol']}", expanded=True):
-                    news_items = fetch_stock_news(sym)
-                    if news_items:
-                        for title, link in news_items:
-                            st.markdown(f"- [{title}]({link})")
-                    else:
-                        st.caption("या स्टॉकसाठी लगेचची मोठी बातमी सापडली नाही.")
         else:
-            st.info("सध्या दिलेल्या फिल्टरनुसार कोणताही स्टॉक सापडला नाही. वरचे स्लाइडर्स थोडे सैल करून पुन्हा तपासा.")
+            st.info("सध्या निवडलेल्या कालावधीत/फिल्टरमध्ये कोणतीही मोठी वीकेंड बातमी सापडली नाही.")
+
+# ==========================================
+# TAB 2: Fyers Technical Breakout Screener
+# =======
