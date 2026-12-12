@@ -461,11 +461,6 @@ with tab1:
                     time.sleep(0.15)
                 except Exception:
                     pass
-                                         "Published_IST": news_items[0]["published"],
-                    "English_News": news_items[0]["eng_link"],
-                    "Marathi_News": news_items[0]["mar_link"],
-                    "All_News": news_items
-                })
                                 progress.progress((idx + 1) / len(stock_list))
 
             status_text.text("स्कॅनिंग पूर्ण झाले.")
