@@ -11,8 +11,8 @@ import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
-st.set_page_config(page_title="Fyers F&O Candlestick & 3M 5m Backtest Screener", layout="wide")
-st.title("📈 Fyers Candlestick Pattern & 3M 5m Win-Rate Screener (F&O)")
+st.set_page_config(page_title="Fyers F&O Candlestick & Weekend News Screener", layout="wide")
+st.title("📈 Fyers Candlestick Pattern & Weekend News Screener (F&O)")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
@@ -264,149 +264,6 @@ def get_candles(fyers, symbol, resolution, days_back):
     return pd.DataFrame()
 
 
-def get_3m_5min_candles(fyers, symbol, total_days=90, chunk_days=30):
-    """गेल्या ३ महिन्यांचा (९० दिवसांचा) 5m डेटा ३०-३० दिवसांच्या तुकड्यांत मिळवणे"""
-    frames = []
-    end_dt = datetime.now(IST)
-    remaining = total_days
-    curr_end = end_dt
-
-    while remaining > 0:
-        step = min(chunk_days, remaining)
-        curr_start = curr_end - timedelta(days=step)
-        data = {
-            "symbol": symbol,
-            "resolution": "5",
-            "date_format": "1",
-            "range_from": curr_start.strftime("%Y-%m-%d"),
-            "range_to": curr_end.strftime("%Y-%m-%d"),
-            "cont_flag": "1"
-        }
-        try:
-            res = fyers.history(data=data)
-            if res.get("s") == "ok" and "candles" in res and len(res["candles"]) > 0:
-                df_part = pd.DataFrame(res["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
-                df_part["datetime"] = pd.to_datetime(df_part["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
-                frames.append(df_part)
-        except Exception:
-            pass
-        remaining -= step
-        curr_end = curr_start - timedelta(days=1)
-        time.sleep(0.12)
-
-    if not frames:
-        return pd.DataFrame()
-
-    combined = pd.concat(frames, ignore_index=True)
-    combined = combined.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-    return combined
-
-
-def identify_5m_candle_pattern(df_5m, idx):
-    """5-मिनिटांच्या चार्टवर idx कॅन्डलमध्ये Bullish किंवा Bearish पॅटर्न शोधणे"""
-    if idx < 1 or idx >= len(df_5m):
-        return None, None
-
-    c0 = df_5m.iloc[idx - 1]
-    c1 = df_5m.iloc[idx]
-
-    o0, cl0 = c0["open"], c0["close"]
-    o1, h1, l1, cl1 = c1["open"], c1["high"], c1["low"], c1["close"]
-
-    total_range = h1 - l1
-    if total_range <= 0:
-        return None, None
-
-    body = abs(cl1 - o1)
-    upper_wick = h1 - max(o1, cl1)
-    lower_wick = min(o1, cl1) - l1
-    body_ratio = body / total_range
-
-    # Bullish 5m Candlestick Patterns
-    if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.55):
-        return "Bullish", "Bullish Engulfing"
-    if (lower_wick >= body * 2.0) and (upper_wick <= body * 0.4) and (cl1 >= o1):
-        return "Bullish", "Hammer"
-    if (cl1 > o1) and (body_ratio >= 0.75):
-        return "Bullish", "Strong Bullish Candle"
-
-    # Bearish 5m Candlestick Patterns
-    if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.55):
-        return "Bearish", "Bearish Engulfing"
-    if (upper_wick >= body * 2.0) and (lower_wick <= body * 0.4) and (cl1 <= o1):
-        return "Bearish", "Shooting Star"
-    if (cl1 < o1) and (body_ratio >= 0.75):
-        return "Bearish", "Strong Bearish Candle"
-
-    return None, None
-
-
-def backtest_3m_5m_patterns(df_5m, target_move_pct=1.0, forward_candles=12, min_win_rate=40.0, min_signals=3):
-    """
-    गेल्या ३ महिन्यांच्या 5m डेटावर प्रत्येक Bullish/Bearish कॅन्डल पॅटर्ननंतर
-    पुढील `forward_candles` मध्ये `target_move_pct` मोमेंटम झाली का ते मोजणे.
-    """
-    if df_5m.empty or len(df_5m) < (forward_candles + 25):
-        return []
-
-    highs = df_5m["high"].to_numpy()
-    lows = df_5m["low"].to_numpy()
-    closes = df_5m["close"].to_numpy()
-    vols = df_5m["volume"].to_numpy()
-
-    # पॅटर्ननुसार (bias, pattern_name) सांख्यिकी साठवणे
-    stats = {}
-    limit_idx = len(df_5m) - forward_candles - 1
-
-    for i in range(20, limit_idx):
-        avg_v = vols[i - 20:i].mean()
-        if avg_v > 0 and vols[i] < avg_v * 1.1:
-            continue
-
-        bias, pat_name = identify_5m_candle_pattern(df_5m, i)
-        if not bias:
-            continue
-
-        entry = closes[i]
-        if entry <= 0:
-            continue
-
-        future_high = highs[i + 1:i + 1 + forward_candles].max()
-        future_low = lows[i + 1:i + 1 + forward_candles].min()
-
-        if bias == "Bullish":
-            gain_pct = ((future_high - entry) / entry) * 100.0
-            is_win = gain_pct >= target_move_pct
-        else:
-            drop_pct = ((entry - future_low) / entry) * 100.0
-            is_win = drop_pct >= target_move_pct
-
-        key = (bias, pat_name)
-        if key not in stats:
-            stats[key] = {"total": 0, "wins": 0}
-        stats[key]["total"] += 1
-        if is_win:
-            stats[key]["wins"] += 1
-
-    qualifying = []
-    for (bias, pat_name), d in stats.items():
-        total = d["total"]
-        wins = d["wins"]
-        if total >= min_signals:
-            win_rate = round((wins / total) * 100.0, 1)
-            if win_rate > min_win_rate:
-                qualifying.append({
-                    "bias": bias,
-                    "pattern": pat_name,
-                    "wins": wins,
-                    "total": total,
-                    "win_rate": win_rate
-                })
-
-    qualifying.sort(key=lambda x: (x["win_rate"], x["wins"]), reverse=True)
-    return qualifying
-
-
 def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     if len(df_daily) < 22:
         return None, None, 0.0
@@ -434,6 +291,7 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     prev_10_high = df_daily["high"].iloc[-11:-1].max()
     prev_10_low = df_daily["low"].iloc[-11:-1].min()
 
+    # Bullish Patterns
     if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.55):
         return "Bullish", "Bullish Engulfing", rel_vol
     if (lower_wick >= body * 2.0) and (upper_wick <= body * 0.4) and (cl1 >= o1):
@@ -441,6 +299,7 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     if (cl1 > o1) and (body_ratio >= 0.72) and (cl1 > prev_10_high or cl1 > h0):
         return "Bullish", "Strong Bullish Breakout", rel_vol
 
+    # Bearish Patterns
     if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.55):
         return "Bearish", "Bearish Engulfing", rel_vol
     if (upper_wick >= body * 2.0) and (lower_wick <= body * 0.4) and (cl1 <= o1):
@@ -491,10 +350,9 @@ def check_5min_confirmation(df_5m, bias, full_day=True):
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2 = st.tabs([
     "🕯️ 1D Candlestick + 5m Confirmation",
-    "📰 शनिवार-रविवार न्यूज (सोमवारचा Bullish/Bearish अंदाज)",
-    "📊 3M 5m Candlestick Win-Rate (>40%)"
+    "📰 शनिवार-रविवार न्यूज (सोमवारचा Bullish/Bearish अंदाज)"
 ])
 
 with tab1:
@@ -504,7 +362,7 @@ with tab1:
     with col2:
         bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
     with col3:
-                  scan_mode = st.selectbox("5m कन्फर्मेशन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live)"])
+        scan_mode = st.selectbox("5m कन्फर्मेशन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live)"])
 
     if st.button("🚀 Candlestick स्कॅन सुरू करा"):
         current_store = load_store()
@@ -597,101 +455,4 @@ with tab2:
                     "Marathi_News": news_items[0]["mar_link"],
                     "All_News": news_items
                 })
-            progress_n.progress((idx + 1) / len(target_stocks))
-
-        status_n.text("शनिवार-रविवार बातम्यांचे विश्लेषण पूर्ण झाले.")
-        if weekend_hits:
-            st.success(f"📌 शनिवार-रविवारच्या बातम्या असलेले {len(weekend_hits)} F&O स्टॉक्स सापडले!")
-            summary_df = pd.DataFrame(weekend_hits)[[
-                "Monday_Outlook", "Stock", "Sector", "Source", "Published_IST",
-                "Top_Weekend_Headline", "English_News", "Marathi_News"
-            ]]
-            st.dataframe(
-                summary_df,
-                column_config={
-                    "English_News": st.column_config.LinkColumn("English बातमी", display_text="Read Full (EN)"),
-                    "Marathi_News": st.column_config.LinkColumn("मराठी बातमी", display_text="मराठीत वाचा (MR)")
-                },
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.subheader("सविस्तर बातम्या (English & मराठी लिंकसह)")
-            for item in weekend_hits:
-                with st.expander(f"{item['Monday_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=True):
-                    for n in item["All_News"]:
-                        st.markdown(
-                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
-                            f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
-                        )
-        else:
-            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
-
-with tab3:
-    st.markdown(
-        "गेल्या **३ महिन्यांच्या (९० दिवसांच्या)** `5m` चार्टवर प्रत्येक **Bullish** आणि **Bearish** कॅन्डलस्टिक पॅटर्ननंतर "
-        "ठराविक कॅन्डल्समध्ये अपेक्षित मोमेंटम किती वेळा आली ते मोजून **Win Rate > 40%** असलेले F&O स्टॉक्स खाली दाखवले जातात."
-    )
-
-    c1, c2, c3, c4 = st.columns(4)
-    with c1:
-        target_move_pct = st.slider("चांगली मोमेंटम लक्ष्य (%)", 0.5, 4.0, 1.2, 0.1)
-    with c2:
-        forward_candles = st.slider("पुढील किती 5m कॅन्डल्समध्ये लक्ष्य तपासायचे?", 6, 30, 12, 2)
-    with c3:
-        min_signals = st.slider("किमान पॅटर्न वेळा (Signals)", 2, 15, 4, 1)
-    with c4:
-        bt_stock_limit = st.slider("किती F&O स्टॉक्स तपासायचे?", 10, len(stock_list), 50, 10)
-
-    if st.button("📊 3-महिन्यांचा 5m Win-Rate (>40%) स्कॅन सुरू करा"):
-        current_store = load_store()
-        active_token = current_store.get("access_token", "").strip()
-        active_cid = current_store.get("client_id", "").strip()
-
-        if not active_token or not active_cid:
-            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
-        else:
-            fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
-            win_rows = []
-            prog_bt = st.progress(0)
-            stat_bt = st.empty()
-
-            selected_universe = stock_list[:bt_stock_limit]
-            for idx, (fyers_symbol, short_name, sector) in enumerate(selected_universe):
-                stat_bt.text(f"3M 5m बॅकटेस्ट: {short_name} ({idx + 1}/{len(selected_universe)})")
-                try:
-                    df_5m_90d = get_3m_5min_candles(fyers, fyers_symbol, total_days=90, chunk_days=30)
-                    qual_list = backtest_3m_5m_patterns(
-                        df_5m_90d,
-                        target_move_pct=target_move_pct,
-                        forward_candles=forward_candles,
-                        min_win_rate=40.0,
-                        min_signals=min_signals
-                    )
-                    for q in qual_list:
-                        win_rows.append({
-                            "Bias": "🟢 Bullish" if q["bias"] == "Bullish" else "🔴 Bearish",
-                            "Stock": short_name,
-                            "Sector": sector,
-                            "5m_Pattern": q["pattern"],
-                            "Momentum_Hits (Wins)": q["wins"],
-                            "Total_Patterns": q["total"],
-                            "Win_Rate_%": f"{q['win_rate']}%",
-                            "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-                        })
-                except Exception:
-                    pass
-                prog_bt.progress((idx + 1) / len(selected_universe))
-
-            stat_bt.text("३ महिन्यांचा 5m बॅकटेस्ट पूर्ण झाला.")
-            if win_rows:
-                st.success(f"🎯 40% पेक्षा जास्त Win Rate असलेले {len(win_rows)} सेटअप्स सापडले!")
-                st.dataframe(
-                    pd.DataFrame(win_rows),
-                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.info("दिलेल्या मोमेंटम लक्ष्य (%) आणि किमान वेळा (Signals) निकषांनुसार 40% पेक्षा जास्त Win Rate असलेला सेटअप आढळला नाही. लक्ष्य % किंवा किमान वेळा थोडे कमी करून तपासा.")
-                
+            progress_n.progress
