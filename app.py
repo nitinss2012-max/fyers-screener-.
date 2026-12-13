@@ -124,52 +124,52 @@ def fetch_stock_news(symbol_name, weekend_only=False):
                     continue
 
                 combined_check = f"{raw_title} {source_name} {rss_link}".lower()
-                if any(b in combined_check for b in BLOCKED_SOURCES):
-                    continue
-
-                if " - " in raw_title:
-                    parts = raw_title.rsplit(" - ", 1)
-                    clean_title = parts[0].strip()
-                    if not source_name:
-                        source_name = parts[1].strip()
-                else:
-                    clean_title = raw_title.strip()
-
-                pub_ist = None
-                pub_label = ""
-                if pub_raw:
-                    try:
-                        pub_dt = parsedate_to_datetime(pub_raw)
-                        pub_ist = pub_dt.astimezone(IST)
-                        day_name = "शनिवार" if pub_ist.weekday() == 5 else ("रविवार" if pub_ist.weekday() == 6 else pub_ist.strftime("%a"))
-                        pub_label = f"{day_name}, {pub_ist.strftime('%d-%m %H:%M')}"
-                    except Exception:
-                        pass
-
-                if weekend_only:
-                    if pub_ist is None or not (sat_start <= pub_ist <= sun_end):
-                        continue
-
-                sentiment, score = classify_headline_sentiment(clean_title)
-                eng_link, mar_link = build_readable_links(clean_title, source_name, rss_link)
-
-                news_list.append({
-                    "title": clean_title,
-                    "source": source_name or "News",
-                    "eng_link": eng_link,
-                    "mar_link": mar_link,
-                    "published": pub_label,
-                    "sentiment": sentiment,
-                    "score": score
-                })
-                if len(news_list) >= 3:
-                    break
-            return news_list
+                            news_list.append({
+                "title": raw_title,
+                "source": source_name,
+                "link": rss_link,
+                "published": pub_raw,
+                "check": combined_check,
+            })
+        return news_list
     except Exception:
-        pass
-    return []
+        return []
 
 
+def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
+    rows = []
+    seen = set()
+    if csv_path and os.path.exists(csv_path):
+        try:
+            df_list = pd.read_csv(csv_path)
+            cols_lower = {str(c).strip().lower(): c for c in df_list.columns}
+            sym_col = cols_lower.get("symbol") or df_list.columns[0]
+            sec_col = cols_lower.get("sector") or cols_lower.get("industry")
+
+            for _, r in df_list.iterrows():
+                raw_sym = str(r.get(sym_col, "")).strip()
+                if not raw_sym or raw_sym.lower() == "nan":
+                    continue
+                clean_sym = raw_sym.replace("NSE:", "").replace("-EQ", "").strip()
+                if not clean_sym or clean_sym in seen:
+                    continue
+                seen.add(clean_sym)
+                fyers_sym = f"NSE:{clean_sym}-EQ"
+                sector_val = str(r.get(sec_col, "F&O / Nifty")).strip() if sec_col else "F&O / Nifty"
+                if not sector_val or sector_val.lower() == "nan":
+                    sector_val = "F&O / Nifty"
+                rows.append((fyers_sym, clean_sym, sector_val))
+        except Exception:
+            rows = []
+
+    if not rows:
+        rows = [
+            ("NSE:RELIANCE-EQ", "RELIANCE", "Oil & Gas"),
+            ("NSE:TCS-EQ", "TCS", "IT"),
+            ("NSE:SBIN-EQ", "SBIN", "Financial Services"),
+        ]
+
+    return rows
 store = load_store()
 today_str = datetime.now(IST).strftime("%Y-%m-%d")
 is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
