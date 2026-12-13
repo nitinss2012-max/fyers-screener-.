@@ -124,7 +124,7 @@ def fetch_stock_news(symbol_name, weekend_only=False):
                     continue
 
                 combined_check = f"{raw_title} {source_name} {rss_link}".lower()
-                            news_list.append({
+                                        news_list.append({
                 "title": raw_title,
                 "source": source_name,
                 "link": rss_link,
