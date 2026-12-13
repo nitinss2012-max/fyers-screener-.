@@ -381,9 +381,10 @@ def check_5min_confirmation(df_5m, bias, full_day=True):
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-tab1, tab2 = st.tabs([
-    "🕯️ 1D Candlestick + 15m→5m Confirmation",
-    "📰 शनिवार-रविवार न्यूज (सोमवारचा Bullish/Bearish अंदाज)"
+tab1, tab2, tab3 = st.tabs([
+    "🕯️ 1D Candlestick + 5m Confirmation",
+    "📰 शनिवार-रविवार न्यूज (सोमवार Bullish/Bearish संभाव्य)",
+    "🚀 Nifty 500 Swing (6M Breakout + Retest)",
 ])
 
 with tab1:
@@ -570,5 +571,62 @@ with tab2:
                             f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
                         )
         else:
-            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
-            
+
+with tab3:
+    st.subheader("🚀 Nifty 500 Swing — 1D 6M Breakout + Retest + Bullish Candlestick")
+
+    n500_csv = st.text_input("Nifty 500 CSV File Path", value="nifty500_stocks.csv")
+    n500_list = load_stock_universe(n500_csv)
+    st.caption(f"लोड झालेले स्टॉक्स: {len(n500_list)}")
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        lookback_bars = st.slider("६ महिने Lookback (Trading Candles)", 100, 160, 126, 5)
+    with c2:
+        brk_vol_mult = st.slider("Breakout किमान Volume (x20-Day Avg)", 1.2, 5.0, 1.8, 0.1)
+    with c3:
+        retest_tol = st.slider("Retest Tolerance (%)", 0.5, 4.0, 1.5, 0.25)
+
+    if st.button("🔍 Nifty 500 Swing Scan सुरू करा"):
+        cur_store = load_store()
+        tok = cur_store.get("access_token", "").strip()
+        cid = cur_store.get("client_id", "").strip()
+
+        if not tok or not cid:
+            st.warning("कृपया आधी Fyers Login करून Access Token तयार करा.")
+        elif not n500_list:
+            st.error("Nifty 500 CSV फाइल सापडली नाही किंवा रिक्त आहे.")
+        else:
+            fyers_swing = fyersModel.FyersModel(client_id=cid, is_async=False, token=tok, log_path="")
+            swing_hits = []
+            prog = st.progress(0)
+            stat = st.empty()
+
+            for i, (fyers_sym, short_sym, sec) in enumerate(n500_list):
+                stat.text(f"Scanning {i + 1}/{len(n500_list)}: {short_sym}")
+                try:
+                    df_1d = get_candles(fyers_swing, fyers_sym, "D", 280)
+                    if not df_1d.empty:
+                        df_1d = df_1d.rename(columns={"datetime": "date"}).sort_values("date").reset_index(drop=True)
+                        hit = check_breakout_retest_swing(
+                            df_1d,
+                            lookback_days=lookback_bars,
+                            vol_mult=brk_vol_mult,
+                            retest_tol_pct=retest_tol,
+                        )
+                        if hit:
+                            swing_hits.append({"Stock": short_sym, "Sector": sec, **hit})
+                    time.sleep(0.15)
+                except Exception:
+                    pass
+                prog.progress((i + 1) / len(n500_list))
+
+            stat.empty()
+            prog.empty()
+
+            if swing_hits:
+                st.success(f"एकूण {len(swing_hits)} स्टॉक्स सापडले:")
+                st.dataframe(pd.DataFrame(swing_hits), use_container_width=True, hide_index=True)
+            else:
+                st.info("सध्याच्या निकषांनुसार कोणताही Nifty 500 स्टॉक आढळला नाही.")
+            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.") यू
