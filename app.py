@@ -570,7 +570,8 @@ with tab2:
                             f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
                             f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
                         )
-        else:
+        else: st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
+        
 
 with tab3:
     st.subheader("🚀 Nifty 500 Swing — 1D 6M Breakout + Retest + Bullish Candlestick")
@@ -629,4 +630,4 @@ with tab3:
                 st.dataframe(pd.DataFrame(swing_hits), use_container_width=True, hide_index=True)
             else:
                 st.info("सध्याच्या निकषांनुसार कोणताही Nifty 500 स्टॉक आढळला नाही.")
-            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.") यू
+            
