@@ -405,8 +405,8 @@ st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
 tab1, tab2, tab3 = st.tabs([
     "🕯️ 1D Candlestick + 5m Confirmation",
-    "📰 शनिवार-रविवार न्यूज (सोमवार Bullish/Bearish संभाव्य)",
-    "🚀 Nifty 500 Swing (6M Breakout + Retest)",
+    "📰 शनिवार-रविवार न्यूज (सोमवार Bullish/Bearish संभाव्यता)",
+    "🎯 Nifty 500 Exact Screener",
 ])
 
 with tab1:
@@ -594,62 +594,76 @@ with tab2:
                         )
         else: st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
         
-
 with tab3:
-    st.subheader("🚀 Nifty 500 Swing — 1D 6M Breakout + Retest + Bullish Candlestick")
+    st.subheader("🎯 Nifty 500 Exact Stock Screener")
 
-    n500_csv = st.text_input("Nifty 500 CSV File Path", value="nifty500_stocks.csv")
-    n500_list = load_stock_universe(n500_csv)
-    st.caption(f"लोड झालेले स्टॉक्स: {len(n500_list)}")
+    with st.expander("⚙️ Screener Parameters", expanded=True):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            min_price = st.number_input("Min Price (₹)", min_value=1.0, value=50.0, step=10.0, key="n500_min_p")
+            max_price = st.number_input("Max Price (₹)", min_value=10.0, value=50000.0, step=500.0, key="n500_max_p")
+        with c2:
+            min_vol_ratio = st.slider("Min Volume Spike (x Avg)", 1.0, 5.0, 1.5, 0.1, key="n500_vol")
+            retest_tol_pct = st.slider("Retest Tolerance (%)", 0.5, 5.0, 1.5, 0.25, key="n500_ret")
+        with c3:
+            min_turnover_cr = st.number_input("Min Turnover (₹ Cr)", min_value=0.1, value=5.0, step=1.0, key="n500_turn")
+            exclude_bearish = st.checkbox("Bearish News वगळा", value=True, key="n500_bear")
 
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        lookback_bars = st.slider("६ महिने Lookback (Trading Candles)", 100, 160, 126, 5)
-    with c2:
-        brk_vol_mult = st.slider("Breakout किमान Volume (x20-Day Avg)", 1.2, 5.0, 1.8, 0.1)
-    with c3:
-        retest_tol = st.slider("Retest Tolerance (%)", 0.5, 4.0, 1.5, 0.25)
+    n500_list = load_stock_universe("ind_nifty500list.csv")
+    st.caption(f"Loaded Nifty 500 Stocks: {len(n500_list)}")
 
-    if st.button("🔍 Nifty 500 Swing Scan सुरू करा"):
-        cur_store = load_store()
-        tok = cur_store.get("access_token", "").strip()
-        cid = cur_store.get("client_id", "").strip()
+    if st.button("🔍 Scan Nifty 500", type="primary", key="n500_scan_btn"):
+        current_store = load_store()
+        active_token = current_store.get("access_token", "").strip()
+        active_cid = current_store.get("client_id", "").strip()
 
-        if not tok or not cid:
-            st.warning("कृपया आधी Fyers Login करून Access Token तयार करा.")
+        if not active_token or not active_cid:
+            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token सेट करा.")
         elif not n500_list:
-            st.error("Nifty 500 CSV फाइल सापडली नाही किंवा रिक्त आहे.")
+            st.warning("`ind_nifty500list.csv` फाइल सापडली नाही. ती GitHub रिपॉझिटरीमध्ये `app.py` सोबत ठेवा.")
         else:
-            fyers_swing = fyersModel.FyersModel(client_id=cid, is_async=False, token=tok, log_path="")
-            swing_hits = []
-            prog = st.progress(0)
-            stat = st.empty()
+            fyers_client = fyersModel.FyersModel(
+                client_id=active_cid, is_async=False, token=active_token, log_path=""
+            )
+            results = []
+            progress = st.progress(0)
+            status_box = st.empty()
+            total = len(n500_list)
 
-            for i, (fyers_sym, short_sym, sec) in enumerate(n500_list):
-                stat.text(f"Scanning {i + 1}/{len(n500_list)}: {short_sym}")
+            for idx, item in enumerate(n500_list, start=1):
+                sym = item[0] if isinstance(item, (tuple, list)) else str(item)
+                short_name = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else sym
+                status_box.text(f"Scanning: {short_name} ({idx}/{total})")
                 try:
-                    df_1d = get_candles(fyers_swing, fyers_sym, "D", 280)
-                    if not df_1d.empty:
-                        df_1d = df_1d.rename(columns={"datetime": "date"}).sort_values("date").reset_index(drop=True)
-                        hit = check_breakout_retest_swing(
-                            df_1d,
-                            lookback_days=lookback_bars,
-                            vol_mult=brk_vol_mult,
-                            retest_tol_pct=retest_tol,
-                        )
-                        if hit:
-                            swing_hits.append({"Stock": short_sym, "Sector": sec, **hit})
-                    time.sleep(0.15)
+                    df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=240)
+                    row = evaluate_nifty500_stock(
+                        symbol=sym,
+                        df=df_sym,
+                        min_price=min_price,
+                        max_price=max_price,
+                        min_vol_ratio=min_vol_ratio,
+                        min_turnover=min_turnover_cr * 1_00_00_000,
+                        retest_tolerance=retest_tol_pct / 100.0,
+                    )
+                    if row:
+                        if exclude_bearish and str(row.get("News Sentiment", "")).startswith("Bearish"):
+                            continue
+                        row["Stock"] = short_name
+                        results.append(row)
                 except Exception:
                     pass
-                prog.progress((i + 1) / len(n500_list))
 
-            stat.empty()
-            prog.empty()
+                if idx % 10 == 0:
+                    time.sleep(0.2)
+                progress.progress(idx / total)
 
-            if swing_hits:
-                st.success(f"एकूण {len(swing_hits)} स्टॉक्स सापडले:")
-                st.dataframe(pd.DataFrame(swing_hits), use_container_width=True, hide_index=True)
+            progress.empty()
+            status_box.empty()
+
+            if results:
+                df_res = pd.DataFrame(results)
+                st.success(f"अटी पूर्ण करणारे {len(df_res)} स्टॉक्स सापडले.")
+                st.dataframe(df_res, use_container_width=True)
             else:
-                st.info("सध्याच्या निकषांनुसार कोणताही Nifty 500 स्टॉक आढळला नाही.")
-            
+                st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
+                
