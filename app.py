@@ -226,13 +226,25 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
 
 def load_stock_universe(csv_path="fno_stocks.csv"):
     rows = []
-    if os.path.exists(csv_path):
-        try:
-            df_list = pd.read_csv(csv_path)
-            if not df_list.empty:
-                col_map = {str(c).strip().lower(): c for c in df_list.columns}
-                sym_col = col_map.get("symbol") or col_map.get("ticker") or df_list.columns[0]
-                sec_col = col_map.get("sector") or col_map.get("industry")
+    def load_stock_universe(csv_path: str = "ind_nifty500list.csv") -> list:
+    rows = []
+    if csv_path and os.path.exists(csv_path):
+        df_list = pd.read_csv(csv_path)
+        cols_lower = {str(c).strip().lower(): c for c in df_list.columns}
+        sym_col = cols_lower.get("symbol") or df_list.columns[0]
+        sec_col = cols_lower.get("sector") or cols_lower.get("industry")
+
+        for _, r in df_list.iterrows():
+            raw_sym = str(r.get(sym_col, "")).strip()
+            if not raw_sym or raw_sym.lower() == "nan":
+                continue
+            fyers_sym = raw_sym if ":" in raw_sym else f"NSE:{raw_sym}-EQ"
+            sector_val = str(r.get(sec_col, "Nifty 500")).strip() if sec_col else "Nifty 500"
+            rows.append((fyers_sym, raw_sym, sector_val))
+        return rows
+
+    # CSV फाइल सापडली नाही तर रिक्त यादी परत करा (चुकून ३ स्टॉक्सचा फॉल बॅक टाळण्यासाठी)
+    return []
 
                 for _, row in df_list.iterrows():
                     raw_sym = str(row.get(sym_col, "")).strip()
