@@ -625,6 +625,7 @@ with tab3:
             fyers_client = fyersModel.FyersModel(
                 client_id=active_cid, is_async=False, token=active_token, log_path=""
             )
+            errors = []
             results = []
             progress = st.progress(0)
             status_box = st.empty()
@@ -636,6 +637,8 @@ with tab3:
                 status_box.text(f"Scanning: {short_name} ({idx}/{total})")
                 try:
                     df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=240)
+                    if df_sym is None or df_sym.empty:
+                        continue
                     row = evaluate_nifty500_stock(
                         symbol=sym,
                         df=df_sym,
@@ -650,8 +653,9 @@ with tab3:
                             continue
                         row["Stock"] = short_name
                         results.append(row)
-                except Exception:
-                    pass
+                except Exception as e:
+                    if len(errors) < 5:
+                        errors.append(f"{sym}: {e}")
 
                 if idx % 10 == 0:
                     time.sleep(0.2)
@@ -659,6 +663,11 @@ with tab3:
 
             progress.empty()
             status_box.empty()
+
+            if errors:
+                st.warning("काही स्टॉक्स स्कॅन करताना एरर आले:")
+                for err in errors:
+                    st.code(err)
 
             if results:
                 df_res = pd.DataFrame(results)
