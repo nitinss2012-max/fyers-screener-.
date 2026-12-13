@@ -131,9 +131,9 @@ def fetch_stock_news(symbol_name, weekend_only=False):
                 "published": pub_raw,
                 "check": combined_check,
             })
-        return news_list
+               return news_list
     except Exception:
-    return []
+               return []
 def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
     rows = []
     seen = set()
