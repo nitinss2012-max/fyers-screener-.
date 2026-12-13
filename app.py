@@ -4,6 +4,7 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlparse
 import pandas as pd
 import requests
@@ -131,7 +132,6 @@ def fetch_stock_news(symbol_name, weekend_only=False):
 
                 if weekend_only and pub_raw:
                     try:
-                        from email.utils import parsedate_to_datetime
                         dt_pub = parsedate_to_datetime(pub_raw).astimezone(IST)
                         if not (sat_start <= dt_pub <= sun_end):
                             continue
@@ -256,7 +256,6 @@ def evaluate_nifty500_stock(
     if vol_ratio < min_vol_ratio:
         return None
 
-    # मागील सुमारे ६ महिन्यांचा (अंदाजे १२६ ट्रेडिंग सेशन्स) उच्चांक आणि रिटेस्ट तपासणी
     lookback = df.iloc[-127:-1] if len(df) >= 127 else df.iloc[:-1]
     six_m_high = float(lookback["high"].max()) if not lookback.empty else close_p
 
@@ -487,12 +486,9 @@ with tab1:
                     if not df_d.empty and not df_5m.empty:
                         bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                         if bias:
-                                                     allowed = (
-                                bias_filter == "दोन्ही (Bullish & Bearish)"
-                                or (bias_filter == "फक्त Bullish" and bias == "Bullish")
-                                or (bias_filter == "फक्त Bearish" and bias == "Bearish")
-                            )
-                            if allowed:
+                            is_bull = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bullish") and bias == "Bullish"
+                            is_bear = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bearish") and bias == "Bearish"
+                            if is_bull or is_bear:
                                 sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
                                 tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
 
@@ -587,8 +583,8 @@ with tab2:
             status_n.text(f"शनिवार-रविवार बातम्या तपासत आहे: {short_name} ({idx + 1}/{len(target_stocks)})")
             news_items = fetch_stock_news(short_name, weekend_only=True)
             if news_items:
-                bull_cnt = sum(1 for n in news_items if "Bullish" in n.get("sentiment", ""))
-                bear_cnt = sum(1 for n in news_items if "Bearish" in n.get("sentiment", ""))
+                bull_cnt = sum(1 for n in news_items if "Bullish" in n["sentiment"])
+                bear_cnt = sum(1 for n in news_items if "Bearish" in n["sentiment"])
 
                 if bull_cnt > bear_cnt:
                     monday_bias = "🟢 Bullish शक्यता"
@@ -597,21 +593,15 @@ with tab2:
                 else:
                     monday_bias = "🟡 Mixed / Watch"
 
-                eng_link, mar_link = build_readable_links(
-                    news_items[0].get("title", ""),
-                    news_items[0].get("source", ""),
-                    news_items[0].get("link", ""),
-                )
-
                 weekend_hits.append({
                     "Monday_Outlook": monday_bias,
                     "Stock": short_name,
                     "Sector": sector,
-                    "Source": news_items[0].get("source", ""),
-                    "Top_Weekend_Headline": news_items[0].get("title", ""),
-                    "Published_IST": news_items[0].get("published", ""),
-                    "English_News": news_items[0].get("eng_link", eng_link),
-                    "Marathi_News": news_items[0].get("mar_link", mar_link),
+                    "Source": news_items[0]["source"],
+                    "Top_Weekend_Headline": news_items[0]["title"],
+                    "Published_IST": news_items[0]["published"],
+                    "English_News": news_items[0]["eng_link"],
+                    "Marathi_News": news_items[0]["mar_link"],
                     "All_News": news_items
                 })
             progress_n.progress((idx + 1) / len(target_stocks))
@@ -637,11 +627,9 @@ with tab2:
             for item in weekend_hits:
                 with st.expander(f"{item['Monday_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=True):
                     for n in item["All_News"]:
-                        sent_txt = n.get("sentiment") or classify_headline_sentiment(n.get("title", ""))[0]
-                        e_lnk, m_lnk = build_readable_links(n.get("title", ""), n.get("source", ""), n.get("link", ""))
                         st.markdown(
-                            f"- **{sent_txt}** ({n.get('published', '')} | *{n.get('source', '')}*): **{n.get('title', '')}**  \n"
-                            f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n.get('eng_link', e_lnk)}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n.get('mar_link', m_lnk)})"
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
+                            f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
                         )
         else:
             st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
@@ -689,48 +677,18 @@ with tab3:
                 short_name = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else sym
                 status_box.text(f"Scanning: {short_name} ({idx}/{total})")
                 try:
-                    if "fetch_fyers_history_df" in globals():
-                        df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=240)
-                    else:
-                        df_sym = get_candles(fyers_client, sym, "D", 240)
-
+                    df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=240)
                     if df_sym is None or df_sym.empty:
                         continue
-
-                    if "evaluate_nifty500_stock" in globals():
-                        row = evaluate_nifty500_stock(
-                            symbol=sym,
-                            df=df_sym,
-                            min_price=min_price,
-                            max_price=max_price,
-                            min_vol_ratio=min_vol_ratio,
-                            min_turnover=min_turnover_cr * 1_00_00_000,
-                            retest_tolerance=retest_tol_pct / 100.0,
-                        )
-                    else:
-                        last_r = df_sym.iloc[-1]
-                        c_p = float(last_r["close"])
-                        v_l = float(last_r["volume"])
-                        t_over = c_p * v_l
-                        avg_v = float(df_sym["volume"].iloc[-21:-1].mean()) if len(df_sym) >= 22 else 0.0
-                        v_rat = round(v_l / avg_v, 2) if avg_v > 0 else 0.0
-                        lb = df_sym.iloc[-127:-1] if len(df_sym) >= 127 else df_sym.iloc[:-1]
-                        h_6m = float(lb["high"].max()) if not lb.empty else c_p
-                        tol = retest_tol_pct / 100.0
-                        ok_cond = (
-                            (min_price <= c_p <= max_price)
-                            and (t_over >= min_turnover_cr * 1_00_00_000)
-                            and (v_rat >= min_vol_ratio)
-                            and (c_p >= h_6m * (1.0 - tol))
-                        )
-                        row = {
-                            "Close": round(c_p, 2),
-                            "6M_High": round(h_6m, 2),
-                            "Vol_Spike_x": v_rat,
-                            "Turnover_Cr": round(t_over / 1_00_00_000, 2),
-                            "News Sentiment": "⚪ Neutral",
-                        } if ok_cond else None
-
+                    row = evaluate_nifty500_stock(
+                        symbol=sym,
+                        df=df_sym,
+                        min_price=min_price,
+                        max_price=max_price,
+                        min_vol_ratio=min_vol_ratio,
+                        min_turnover=min_turnover_cr * 1_00_00_000,
+                        retest_tolerance=retest_tol_pct / 100.0,
+                    )
                     if row:
                         if exclude_bearish and str(row.get("News Sentiment", "")).startswith("Bearish"):
                             continue
@@ -758,4 +716,3 @@ with tab3:
                 st.dataframe(df_res, use_container_width=True)
             else:
                 st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
-        
