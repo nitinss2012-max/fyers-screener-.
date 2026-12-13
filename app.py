@@ -4,7 +4,6 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlparse
 import pandas as pd
 import requests
@@ -124,11 +123,29 @@ def fetch_stock_news(symbol_name, weekend_only=False):
                     continue
 
                 combined_check = f"{raw_title} {source_name} {rss_link}".lower()
+                if any(b in combined_check for b in BLOCKED_SOURCES):
+                    continue
+
+                sentiment_label, _ = classify_headline_sentiment(raw_title)
+                eng_link, mar_link = build_readable_links(raw_title, source_name, rss_link)
+
+                if weekend_only and pub_raw:
+                    try:
+                        from email.utils import parsedate_to_datetime
+                        dt_pub = parsedate_to_datetime(pub_raw).astimezone(IST)
+                        if not (sat_start <= dt_pub <= sun_end):
+                            continue
+                    except Exception:
+                        pass
+
                 news_list.append({
                     "title": raw_title,
                     "source": source_name,
                     "link": rss_link,
                     "published": pub_raw,
+                    "sentiment": sentiment_label,
+                    "eng_link": eng_link,
+                    "mar_link": mar_link,
                     "check": combined_check,
                 })
             return news_list
@@ -136,95 +153,8 @@ def fetch_stock_news(symbol_name, weekend_only=False):
     except Exception:
         return []
 
+
 def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
-    rows = []
-    seen = set()
-    if csv_path and os.path.exists(csv_path):
-        try:
-            df_list = pd.read_csv(csv_path)
-            cols_lower = {str(c).strip().lower(): c for c in df_list.columns}
-            sym_col = cols_lower.get("symbol") or df_list.columns[0]
-            sec_col = cols_lower.get("sector") or cols_lower.get("industry")
-
-            for _, r in df_list.iterrows():
-                raw_sym = str(r.get(sym_col, "")).strip()
-                if not raw_sym or raw_sym.lower() == "nan":
-                    continue
-                clean_sym = raw_sym.replace("NSE:", "").replace("-EQ", "").strip()
-                if not clean_sym or clean_sym in seen:
-                    continue
-                seen.add(clean_sym)
-                fyers_sym = f"NSE:{clean_sym}-EQ"
-                sector_val = str(r.get(sec_col, "F&O / Nifty")).strip() if sec_col else "F&O / Nifty"
-                if not sector_val or sector_val.lower() == "nan":
-                    sector_val = "F&O / Nifty"
-                rows.append((fyers_sym, clean_sym, sector_val))
-        except Exception:
-            rows = []
-
-    if not rows:
-        rows = [
-            ("NSE:RELIANCE-EQ", "RELIANCE", "Oil & Gas"),
-            ("NSE:TCS-EQ", "TCS", "IT"),
-            ("NSE:SBIN-EQ", "SBIN", "Financial Services"),
-        ]
-
-    return rows
-store = load_store()
-today_str = datetime.now(IST).strftime("%Y-%m-%d")
-is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
-
-if is_today_valid:
-    st.success(f"✅ आजचा ({today_str}) Access Token सक्रिय आहे!")
-else:
-    st.warning("⚠️ आजचा Access Token तयार नाही. खालील १-क्लिक लॉगिन लिंकवरून टोकन जनरेट करा:")
-
-with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_today_valid):
-    client_id = st.text_input("Fyers App ID (Client ID)", value=store["client_id"], type="password")
-    secret_key = st.text_input("Fyers Secret Key", value=store["secret_key"], type="password")
-    redirect_uri = st.text_input("Redirect URI", value=store["redirect_uri"] or DEFAULT_REDIRECT_URI)
-
-    if st.button("💾 API माहिती सेव्ह करा"):
-        save_store(client_id, secret_key, redirect_uri, store["access_token"], store["token_date"])
-        st.success("API माहिती सेव्ह झाली!")
-        st.rerun()
-
-    if client_id.strip() and secret_key.strip():
-        try:
-            session = fyersModel.SessionModel(
-                client_id=client_id.strip(),
-                secret_key=secret_key.strip(),
-                redirect_uri=redirect_uri.strip(),
-                response_type="code",
-                grant_type="authorization_code"
-            )
-            login_url = session.generate_authcode()
-            st.markdown(f"### 👉 [पायरी १: येथे क्लिक करून Fyers मध्ये लॉगिन करा]({login_url})")
-            st.caption("लॉगिन झाल्यावर ब्राउझरमध्ये उघडलेल्या पेजची संपूर्ण लिंक (URL) कॉपी करा आणि खाली पेस्ट करा.")
-
-            redirect_or_code = st.text_input("पायरी २: लॉगिननंतरची संपूर्ण Redirect URL (किंवा auth_code) येथे पेस्ट करा")
-
-            if st.button("⚡ Access Token Automatic मिळवा आणि सेव्ह करा"):
-                if not redirect_or_code.strip():
-                    st.error("कृपया लॉगिननंतरची Redirect URL किंवा auth_code पेस्ट करा.")
-                else:
-                    clean_code = extract_auth_code(redirect_or_code)
-                    session.set_token(clean_code)
-                    res = session.generate_token()
-                    new_token = res.get("access_token", "")
-                    if new_token:
-                        save_store(client_id, secret_key, redirect_uri, new_token, today_str)
-                        st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
-                        st.rerun()
-                    else:
-                        st.error(f"टोकन मिळाला नाही. Fyers प्रतिसाद: {res}")
-        except Exception as e:
-            st.error(f"लॉगिन लिंक तयार करताना एरर: {e}")
-    else:
-        st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
-
-
-def load_stock_universe(csv_path="fno_stocks.csv"):
     rows = []
     seen = set()
     universe = []
@@ -240,13 +170,10 @@ def load_stock_universe(csv_path="fno_stocks.csv"):
                 raw_sym = str(r.get(sym_col, "")).strip()
                 if not raw_sym or raw_sym.lower() == "nan":
                     continue
-                clean_sym = raw_sym.replace("NSE:", "").replace("-EQ", "").strip()
-                if not clean_sym:
-                    continue
-                sector_val = str(r.get(sec_col, "F&O / Nifty")).strip() if sec_col else "F&O / Nifty"
+                sector_val = str(r.get(sec_col, "Nifty 500")).strip() if sec_col else "Nifty 500"
                 if not sector_val or sector_val.lower() == "nan":
-                    sector_val = "F&O / Nifty"
-                rows.append((clean_sym, sector_val))
+                    sector_val = "Nifty 500"
+                rows.append((raw_sym, sector_val))
         except Exception:
             rows = []
 
@@ -274,9 +201,11 @@ def load_stock_universe(csv_path="fno_stocks.csv"):
             continue
         seen.add(fyers_sym)
         short_name = fyers_sym.replace("NSE:", "").replace("-EQ", "")
-        universe.append((fyers_sym, short_name, sector if sector else "F&O / Nifty"))
+        universe.append((fyers_sym, short_name, sector))
 
     return universe
+
+
 def get_candles(fyers, symbol, resolution, days_back):
     end_date = datetime.now(IST)
     start_date = end_date - timedelta(days=days_back)
@@ -294,6 +223,60 @@ def get_candles(fyers, symbol, resolution, days_back):
         df["datetime"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
         return df
     return pd.DataFrame()
+
+
+def fetch_fyers_history_df(fyers, symbol, resolution="D", days_back=240):
+    return get_candles(fyers, symbol, resolution, days_back)
+
+
+def evaluate_nifty500_stock(
+    symbol,
+    df,
+    min_price=50.0,
+    max_price=50000.0,
+    min_vol_ratio=1.5,
+    min_turnover=5_00_00_000,
+    retest_tolerance=0.015,
+):
+    if df is None or df.empty or len(df) < 30:
+        return None
+
+    last = df.iloc[-1]
+    close_p = float(last["close"])
+    vol_last = float(last["volume"])
+    turnover = close_p * vol_last
+
+    if not (min_price <= close_p <= max_price):
+        return None
+    if turnover < min_turnover:
+        return None
+
+    avg_vol = float(df["volume"].iloc[-21:-1].mean())
+    vol_ratio = round(vol_last / avg_vol, 2) if avg_vol > 0 else 0.0
+    if vol_ratio < min_vol_ratio:
+        return None
+
+    # मागील सुमारे ६ महिन्यांचा (अंदाजे १२६ ट्रेडिंग सेशन्स) उच्चांक आणि रिटेस्ट तपासणी
+    lookback = df.iloc[-127:-1] if len(df) >= 127 else df.iloc[:-1]
+    six_m_high = float(lookback["high"].max()) if not lookback.empty else close_p
+
+    broke_high = close_p >= six_m_high * (1.0 - retest_tolerance)
+    near_retest = abs(close_p - six_m_high) / six_m_high <= retest_tolerance if six_m_high > 0 else False
+    if not (broke_high or near_retest):
+        return None
+
+    short_sym = symbol.replace("NSE:", "").replace("-EQ", "")
+    news_items = fetch_stock_news(short_sym, weekend_only=False)
+    news_sentiment = news_items[0]["sentiment"] if news_items else "⚪ Neutral"
+
+    return {
+        "Close": round(close_p, 2),
+        "6M_High": round(six_m_high, 2),
+        "Vol_Spike_x": vol_ratio,
+        "Turnover_Cr": round(turnover / 1_00_00_000, 2),
+        "News Sentiment": news_sentiment,
+        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_sym)}",
+    }
 
 
 def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
@@ -341,10 +324,6 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
 
 
 def check_first_15m_to_next_5m(df_15m, df_5m, bias):
-    """
-    इंट्रा-डे मध्ये पहिल्या १५ मिनिटांची कॅन्डल (09:15) क्लोज झाल्यानंतर
-    पुढच्या ५ मिनिटांची कॅन्डल (09:30–09:35) क्लोज होताना Bullish/Bearish कन्फर्मेशन तपासणे.
-    """
     if df_15m.empty or df_5m.empty or bias not in ("Bullish", "Bearish"):
         return False, None
 
@@ -410,6 +389,60 @@ def check_5min_confirmation(df_5m, bias, full_day=True):
     return False, None
 
 
+store = load_store()
+today_str = datetime.now(IST).strftime("%Y-%m-%d")
+is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
+
+if is_today_valid:
+    st.success(f"✅ आजचा ({today_str}) Access Token सक्रिय आहे!")
+else:
+    st.warning("⚠️ आजचा Access Token तयार नाही. खालील १-क्लिक लॉगिन लिंकवरून टोकन जनरेट करा:")
+
+with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_today_valid):
+    client_id = st.text_input("Fyers App ID (Client ID)", value=store["client_id"], type="password")
+    secret_key = st.text_input("Fyers Secret Key", value=store["secret_key"], type="password")
+    redirect_uri = st.text_input("Redirect URI", value=store["redirect_uri"] or DEFAULT_REDIRECT_URI)
+
+    if st.button("💾 API माहिती सेव्ह करा"):
+        save_store(client_id, secret_key, redirect_uri, store["access_token"], store["token_date"])
+        st.success("API माहिती सेव्ह झाली!")
+        st.rerun()
+
+    if client_id.strip() and secret_key.strip():
+        try:
+            session = fyersModel.SessionModel(
+                client_id=client_id.strip(),
+                secret_key=secret_key.strip(),
+                redirect_uri=redirect_uri.strip(),
+                response_type="code",
+                grant_type="authorization_code"
+            )
+            login_url = session.generate_authcode()
+            st.markdown(f"### 👉 [पायरी १: येथे क्लिक करून Fyers मध्ये लॉगिन करा]({login_url})")
+            st.caption("लॉगिन झाल्यावर ब्राउझरमध्ये उघडलेल्या पेजची संपूर्ण लिंक (URL) कॉपी करा आणि खाली पेस्ट करा.")
+
+            redirect_or_code = st.text_input("पायरी २: लॉगिननंतरची संपूर्ण Redirect URL (किंवा auth_code) येथे पेस्ट करा")
+
+            if st.button("⚡ Access Token Automatic मिळवा आणि सेव्ह करा"):
+                if not redirect_or_code.strip():
+                    st.error("कृपया लॉगिननंतरची Redirect URL किंवा auth_code पेस्ट करा.")
+                else:
+                    clean_code = extract_auth_code(redirect_or_code)
+                    session.set_token(clean_code)
+                    res = session.generate_token()
+                    new_token = res.get("access_token", "")
+                    if new_token:
+                        save_store(client_id, secret_key, redirect_uri, new_token, today_str)
+                        st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
+                        st.rerun()
+                    else:
+                        st.error(f"टोकन मिळाला नाही. Fyers प्रतिसाद: {res}")
+        except Exception as e:
+            st.error(f"लॉगिन लिंक तयार करताना एरर: {e}")
+    else:
+        st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
+
+
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
@@ -459,7 +492,7 @@ with tab1:
                                 or (bias_filter == "फक्त Bullish" and bias == "Bullish")
                                 or (bias_filter == "फक्त Bearish" and bias == "Bearish")
                             )
-                            if allowed:
+                                                        if allowed:
                                 sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
                                 tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
 
@@ -494,7 +527,7 @@ with tab1:
                     time.sleep(0.15)
                 except Exception:
                     pass
-                    progress.progress((idx + 1) / len(stock_list))
+                progress.progress((idx + 1) / len(stock_list))
 
             status_text.text("स्कॅनिंग पूर्ण झाले.")
 
@@ -602,8 +635,9 @@ with tab2:
                             f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
                             f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
                         )
-        else: st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
-        
+        else:
+            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
+
 with tab3:
     st.subheader("🎯 Nifty 500 Exact Stock Screener")
 
@@ -619,8 +653,9 @@ with tab3:
             min_turnover_cr = st.number_input("Min Turnover (₹ Cr)", min_value=0.1, value=5.0, step=1.0, key="n500_turn")
             exclude_bearish = st.checkbox("Bearish News वगळा", value=True, key="n500_bear")
 
-    n500_list = load_stock_universe("ind_nifty500list.csv")
-    st.caption(f"Loaded Nifty 500 Stocks: {len(n500_list)}")
+    n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
+    n500_list = load_stock_universe(n500_csv)
+    st.caption(f"Loaded Nifty 500 Stocks: {len(n500_list)} ({n500_csv})")
 
     if st.button("🔍 Scan Nifty 500", type="primary", key="n500_scan_btn"):
         current_store = load_store()
@@ -630,7 +665,7 @@ with tab3:
         if not active_token or not active_cid:
             st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token सेट करा.")
         elif not n500_list:
-            st.warning("`ind_nifty500list.csv` फाइल सापडली नाही. ती GitHub रिपॉझिटरीमध्ये `app.py` सोबत ठेवा.")
+            st.warning("`nifty500_stocks.csv` किंवा `ind_nifty500list.csv` फाइल सापडली नाही. ती GitHub रिपॉझिटरीमध्ये `app.py` सोबत ठेवा.")
         else:
             fyers_client = fyersModel.FyersModel(
                 client_id=active_cid, is_async=False, token=active_token, log_path=""
@@ -685,4 +720,4 @@ with tab3:
                 st.dataframe(df_res, use_container_width=True)
             else:
                 st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
-                
+            
