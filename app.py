@@ -11,8 +11,8 @@ import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
-st.set_page_config(page_title="Fyers F&O Candlestick & Weekend News Screener", layout="wide")
-st.title("📈 Fyers Candlestick Pattern & Weekend News Screener (F&O)")
+st.set_page_config(page_title="Bharat Market Scanner", page_icon="📊", layout="wide")
+st.title("📊 Bharat Market Scanner — F&O & Price Action")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
