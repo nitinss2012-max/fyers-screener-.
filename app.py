@@ -112,8 +112,8 @@ def fetch_stock_news(symbol_name, weekend_only=False):
             sat_start = (now_ist - timedelta(days=days_since_sat)).replace(hour=0, minute=0, second=0, microsecond=0)
             sun_end = sat_start + timedelta(days=2)
 
-        news_list = []
-        for item in items:
+            news_list = []
+            for item in items:
                 raw_title = item.find("title").text if item.find("title") is not None else ""
                 rss_link = item.find("link").text if item.find("link") is not None else ""
                 pub_raw = item.find("pubDate").text if item.find("pubDate") is not None else ""
@@ -125,15 +125,17 @@ def fetch_stock_news(symbol_name, weekend_only=False):
 
                 combined_check = f"{raw_title} {source_name} {rss_link}".lower()
                 news_list.append({
-                "title": raw_title,
-                "source": source_name,
-                "link": rss_link,
-                "published": pub_raw,
-                "check": combined_check,
-            })
-               return news_list
+                    "title": raw_title,
+                    "source": source_name,
+                    "link": rss_link,
+                    "published": pub_raw,
+                    "check": combined_check,
+                })
+            return news_list
+        return []
     except Exception:
-               return []
+        return []
+
 def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
     rows = []
     seen = set()
