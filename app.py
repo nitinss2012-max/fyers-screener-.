@@ -226,59 +226,57 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
 
 def load_stock_universe(csv_path="fno_stocks.csv"):
     rows = []
-    def load_stock_universe(csv_path: str = "ind_nifty500list.csv") -> list:
-    rows = []
+    seen = set()
+    universe = []
+
     if csv_path and os.path.exists(csv_path):
-        df_list = pd.read_csv(csv_path)
-        cols_lower = {str(c).strip().lower(): c for c in df_list.columns}
-        sym_col = cols_lower.get("symbol") or df_list.columns[0]
-        sec_col = cols_lower.get("sector") or cols_lower.get("industry")
+        try:
+            df_list = pd.read_csv(csv_path)
+            cols_lower = {str(c).strip().lower(): c for c in df_list.columns}
+            sym_col = cols_lower.get("symbol") or df_list.columns[0]
+            sec_col = cols_lower.get("sector") or cols_lower.get("industry")
 
-        for _, r in df_list.iterrows():
-            raw_sym = str(r.get(sym_col, "")).strip()
-            if not raw_sym or raw_sym.lower() == "nan":
-                continue
-            fyers_sym = raw_sym if ":" in raw_sym else f"NSE:{raw_sym}-EQ"
-            sector_val = str(r.get(sec_col, "Nifty 500")).strip() if sec_col else "Nifty 500"
-            rows.append((fyers_sym, raw_sym, sector_val))
-        return rows
-
-    # CSV फाइल सापडली नाही तर रिक्त यादी परत करा (चुकून ३ स्टॉक्सचा फॉल बॅक टाळण्यासाठी)
-    return []
-
-                for _, row in df_list.iterrows():
-                    raw_sym = str(row.get(sym_col, "")).strip()
-                    if not raw_sym or raw_sym.lower() == "nan":
-                        continue
-                    sec_val = str(row.get(sec_col, "F&O")).strip() if sec_col else "F&O"
-                    if not sec_val or sec_val.lower() == "nan":
-                        sec_val = "F&O"
-                    rows.append((raw_sym, sec_val))
+            for _, r in df_list.iterrows():
+                raw_sym = str(r.get(sym_col, "")).strip()
+                if not raw_sym or raw_sym.lower() == "nan":
+                    continue
+                clean_sym = raw_sym.replace("NSE:", "").replace("-EQ", "").strip()
+                if not clean_sym:
+                    continue
+                sector_val = str(r.get(sec_col, "F&O / Nifty")).strip() if sec_col else "F&O / Nifty"
+                if not sector_val or sector_val.lower() == "nan":
+                    sector_val = "F&O / Nifty"
+                rows.append((clean_sym, sector_val))
         except Exception:
             rows = []
 
     if not rows:
-        rows = [("RELIANCE", "Oil & Gas"), ("TCS", "IT"), ("SBIN", "Financial Services")]
+        rows = [
+            ("RELIANCE", "Oil & Gas"),
+            ("TCS", "IT"),
+            ("SBIN", "Financial Services"),
+        ]
 
-    seen = set()
-    universe = []
     for raw_sym, sector in rows:
-        if not raw_sym.startswith("NSE:") and not raw_sym.endswith("-EQ"):
-            fyers_sym = f"NSE:{raw_sym}-EQ"
-        elif raw_sym.startswith("NSE:") and not raw_sym.endswith("-EQ"):
-            fyers_sym = f"{raw_sym}-EQ"
+        sym_clean = str(raw_sym).strip()
+        if not sym_clean:
+            continue
+        if sym_clean.startswith("NSE:") and sym_clean.endswith("-EQ"):
+            fyers_sym = sym_clean
+        elif sym_clean.startswith("NSE:"):
+            fyers_sym = f"{sym_clean}-EQ"
+        elif sym_clean.endswith("-EQ"):
+            fyers_sym = f"NSE:{sym_clean}"
         else:
-            fyers_sym = raw_sym
+            fyers_sym = f"NSE:{sym_clean}-EQ"
 
         if fyers_sym in seen:
             continue
         seen.add(fyers_sym)
         short_name = fyers_sym.replace("NSE:", "").replace("-EQ", "")
-        universe.append((fyers_sym, short_name, sector if sector else "F&O"))
+        universe.append((fyers_sym, short_name, sector if sector else "F&O / Nifty"))
+
     return universe
-
-
-
 def get_candles(fyers, symbol, resolution, days_back):
     end_date = datetime.now(IST)
     start_date = end_date - timedelta(days=days_back)
