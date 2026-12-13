@@ -492,7 +492,7 @@ with tab1:
                                 or (bias_filter == "फक्त Bullish" and bias == "Bullish")
                                 or (bias_filter == "फक्त Bearish" and bias == "Bearish")
                             )
-                                                        if allowed:
+                                                         if allowed:
                                 sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
                                 tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
 
@@ -523,6 +523,8 @@ with tab1:
                                     if bias == "Bullish":
                                         bullish_15_to_5.append(row_item)
                                     else:
+                                        bearish_15_to_5.append(row_item)
+
                                         bearish_15_to_5.append(row_item)
                     time.sleep(0.15)
                 except Exception:
