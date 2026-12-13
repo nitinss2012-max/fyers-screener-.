@@ -227,22 +227,44 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
 def load_stock_universe(csv_path="fno_stocks.csv"):
     rows = []
     if os.path.exists(csv_path):
-        df_list = pd.read_csv(csv_path)
-        for _, row in df_list.iterrows():
-            rows.append((str(row["symbol"]).strip(), str(row.get("sector", "F&O")).strip()))
-    else:
+        try:
+            df_list = pd.read_csv(csv_path)
+            if not df_list.empty:
+                col_map = {str(c).strip().lower(): c for c in df_list.columns}
+                sym_col = col_map.get("symbol") or col_map.get("ticker") or df_list.columns[0]
+                sec_col = col_map.get("sector") or col_map.get("industry")
+
+                for _, row in df_list.iterrows():
+                    raw_sym = str(row.get(sym_col, "")).strip()
+                    if not raw_sym or raw_sym.lower() == "nan":
+                        continue
+                    sec_val = str(row.get(sec_col, "F&O")).strip() if sec_col else "F&O"
+                    if not sec_val or sec_val.lower() == "nan":
+                        sec_val = "F&O"
+                    rows.append((raw_sym, sec_val))
+        except Exception:
+            rows = []
+
+    if not rows:
         rows = [("RELIANCE", "Oil & Gas"), ("TCS", "IT"), ("SBIN", "Financial Services")]
 
     seen = set()
     universe = []
     for raw_sym, sector in rows:
-        fyers_sym = raw_sym if raw_sym.startswith("NSE:") else f"NSE:{raw_sym}-EQ"
+        if not raw_sym.startswith("NSE:") and not raw_sym.endswith("-EQ"):
+            fyers_sym = f"NSE:{raw_sym}-EQ"
+        elif raw_sym.startswith("NSE:") and not raw_sym.endswith("-EQ"):
+            fyers_sym = f"{raw_sym}-EQ"
+        else:
+            fyers_sym = raw_sym
+
         if fyers_sym in seen:
             continue
         seen.add(fyers_sym)
         short_name = fyers_sym.replace("NSE:", "").replace("-EQ", "")
         universe.append((fyers_sym, short_name, sector if sector else "F&O"))
     return universe
+
 
 
 def get_candles(fyers, symbol, resolution, days_back):
