@@ -17,6 +17,7 @@ st.subheader("📊 Bharat Market")
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
 OI_HISTORY_FILE = "oi_15m_history.json"
+EOD_TECH_HISTORY_FILE = "eod_strong_movers_history.json"
 DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
 BULLISH_WORDS = [
@@ -573,6 +574,255 @@ def analyze_index_cio(fyers, index_name, fyers_symbol, prev_snap=None, strike_co
         return {"Index": index_name, "Error": str(e)}
 
 
+def load_eod_tech_history() -> dict:
+    if os.path.exists(EOD_TECH_HISTORY_FILE):
+        try:
+            with open(EOD_TECH_HISTORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_eod_tech_history(history_dict: dict):
+    with open(EOD_TECH_HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history_dict, f, ensure_ascii=False, indent=2)
+
+
+def is_after_market_close_ist(now_dt=None) -> tuple[bool, str]:
+    """
+    भारतीय शेअर बाजार बंद झाल्यानंतर (3:30 PM IST नंतर) EOD टेक्निकल एनालिसिस अपडेटसाठी तपासणी.
+    """
+    if now_dt is None:
+        now_dt = datetime.now(IST)
+    market_close = now_dt.replace(hour=15, minute=30, second=0, microsecond=0)
+    if now_dt.weekday() >= 5:
+        return True, f"वीकेंड ({now_dt.strftime('%A')}) — शेवटच्या ट्रेडिंग सत्राचा EOD डेटा उपलब्ध आहे."
+    if now_dt >= market_close:
+        return True, f"मार्केट बंद झाले आहे ({now_dt.strftime('%I:%M %p IST')}) — आजचा अंतिम EOD अपडेट तयार आहे."
+    return False, f"सध्या मार्केट सुरू आहे ({now_dt.strftime('%I:%M %p IST')}). मार्केट बंद झाल्यानंतर (3:30 PM IST नंतर) आजचा अंतिम अपडेट उपलब्ध होईल."
+
+
+def compute_eod_technical_profile(symbol: str, sector: str, df_d: pd.DataFrame, min_move_pct: float = 2.5) -> dict | None:
+    """
+    मार्केट बंद झाल्यानंतर (EOD) स्ट्राँग Bullish किंवा Bearish मुव्हमेंट केलेल्या स्टॉकचे
+    संपूर्ण टेक्निकल पॅरामीटर्स (RSI, EMA 20/50/200, MACD, ADX, ATR%, Bollinger, Volume Ratio, Body%, Breakout) मोजते.
+    """
+    if df_d is None or len(df_d) < 35:
+        return None
+
+    df = df_d.copy().reset_index(drop=True)
+    close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    open_p = df["open"].astype(float)
+    vol = df["volume"].astype(float)
+
+    c_last = float(close.iloc[-1])
+    c_prev = float(close.iloc[-2])
+    o_last = float(open_p.iloc[-1])
+    h_last = float(high.iloc[-1])
+    l_last = float(low.iloc[-1])
+    v_last = float(vol.iloc[-1])
+
+    if c_prev <= 0 or c_last <= 0:
+        return None
+
+    pct_change = round(((c_last - c_prev) / c_prev) * 100.0, 2)
+    if abs(pct_change) < min_move_pct:
+        return None
+
+    direction = "🟢 Strong Bullish" if pct_change > 0 else "🔴 Strong Bearish"
+    is_bull = pct_change > 0
+
+    # 1. Volume Ratio (vs 20D Avg & Prev Day)
+    avg_vol_20 = float(vol.iloc[-21:-1].mean()) if len(vol) >= 21 else float(vol.iloc[:-1].mean())
+    vol_ratio_20d = round(v_last / avg_vol_20, 2) if avg_vol_20 > 0 else 0.0
+    v_prev = float(vol.iloc[-2])
+    vol_vs_prev = round(v_last / v_prev, 2) if v_prev > 0 else 0.0
+
+    # 2. Candle Body % & Close Position in Day Range
+    day_range = h_last - l_last
+    body_pct = round((abs(c_last - o_last) / day_range) * 100.0, 1) if day_range > 0 else 0.0
+    if is_bull:
+        close_loc_pct = round(((c_last - l_last) / day_range) * 100.0, 1) if day_range > 0 else 50.0
+    else:
+        close_loc_pct = round(((h_last - c_last) / day_range) * 100.0, 1) if day_range > 0 else 50.0
+
+    # 3. RSI (14) - Wilder's Smoothing
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rsi_series = 100.0 - (100.0 / (1.0 + rs))
+    rsi_14 = round(float(rsi_series.iloc[-1]), 1) if pd.notna(rsi_series.iloc[-1]) else 50.0
+
+    # 4. EMAs (20, 50, 200)
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    ema200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if len(close) >= 100 else ema50
+
+    if c_last > ema20 > ema50:
+        ema_status = "Above EMA20 & EMA50 (Uptrend)"
+    elif c_last < ema20 < ema50:
+        ema_status = "Below EMA20 & EMA50 (Downtrend)"
+    elif c_last > ema20:
+        ema_status = "Above EMA20"
+    else:
+        ema_status = "Below EMA20"
+
+    dist_ema20_pct = round(((c_last - ema20) / ema20) * 100.0, 2) if ema20 > 0 else 0.0
+
+    # 5. MACD (12, 26, 9)
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
+    signal_line = macd_line.ewm(span=9, adjust=False).mean()
+    macd_hist = macd_line - signal_line
+    macd_val = round(float(macd_line.iloc[-1]), 2)
+    sig_val = round(float(signal_line.iloc[-1]), 2)
+    hist_val = round(float(macd_hist.iloc[-1]), 2)
+    hist_prev = round(float(macd_hist.iloc[-2]), 2)
+    if macd_val > sig_val and hist_val > hist_prev:
+        macd_status = "Bullish Crossover / Expanding"
+    elif macd_val < sig_val and hist_val < hist_prev:
+        macd_status = "Bearish Crossover / Expanding"
+    elif macd_val > sig_val:
+        macd_status = "Above Signal"
+    else:
+        macd_status = "Below Signal"
+
+    # 6. ATR (14) & ATR %
+    prev_close_s = close.shift(1)
+    tr = pd.concat([
+        (high - low),
+        (high - prev_close_s).abs(),
+        (low - prev_close_s).abs()
+    ], axis=1).max(axis=1)
+    atr_14 = float(tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1])
+    atr_pct = round((atr_14 / c_last) * 100.0, 2) if c_last > 0 else 0.0
+    move_vs_atr = round(abs(c_last - c_prev) / atr_14, 2) if atr_14 > 0 else 0.0
+
+    # 7. ADX (14) - Trend Strength
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    atr_sm = tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    plus_di = 100.0 * (plus_dm.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean() / atr_sm.replace(0, float("nan")))
+    minus_di = 100.0 * (minus_dm.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean() / atr_sm.replace(0, float("nan")))
+    dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, float("nan")))
+    adx_series = dx.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+    adx_14 = round(float(adx_series.iloc[-1]), 1) if pd.notna(adx_series.iloc[-1]) else 20.0
+
+    # 8. Bollinger Bands (20, 2) Breakout Check
+    bb_mid = close.rolling(20).mean().iloc[-1]
+    bb_std = close.rolling(20).std().iloc[-1]
+    bb_upper = float(bb_mid + 2 * bb_std) if pd.notna(bb_std) else c_last
+    bb_lower = float(bb_mid - 2 * bb_std) if pd.notna(bb_std) else c_last
+    if c_last > bb_upper:
+        bb_status = "Upper BB Breakout"
+    elif c_last < bb_lower:
+        bb_status = "Lower BB Breakdown"
+    else:
+        bb_status = "Inside BB"
+
+    # 9. 20-Day High/Low Breakout Check
+    prev_20_high = float(high.iloc[-21:-1].max()) if len(high) >= 21 else float(high.iloc[:-1].max())
+    prev_20_low = float(low.iloc[-21:-1].min()) if len(low) >= 21 else float(low.iloc[:-1].min())
+    if is_bull and c_last > prev_20_high:
+        level_break = "20D High Breakout"
+    elif (not is_bull) and c_last < prev_20_low:
+        level_break = "20D Low Breakdown"
+    else:
+        level_break = "Range Move"
+
+    # 10. Exact Parameter Fingerprint (कोणत्या अचूक पॅरामीटर्समुळे ही मुव्ह झाली)
+    matched_params = []
+    if vol_ratio_20d >= 2.0:
+        matched_params.append(f"HighVol({vol_ratio_20d}x)")
+    elif vol_ratio_20d >= 1.3:
+        matched_params.append(f"Vol>{vol_ratio_20d}x")
+    if is_bull and rsi_14 >= 60:
+        matched_params.append(f"RSI({rsi_14})>60")
+    elif (not is_bull) and rsi_14 <= 40:
+        matched_params.append(f"RSI({rsi_14})<40")
+    if adx_14 >= 25:
+        matched_params.append(f"ADX({adx_14})>25")
+    if body_pct >= 65:
+        matched_params.append(f"StrongBody({body_pct}%)")
+    if move_vs_atr >= 1.5:
+        matched_params.append(f"Move={move_vs_atr}xATR")
+    if level_break != "Range Move":
+        matched_params.append(level_break)
+    if bb_status != "Inside BB":
+        matched_params.append(bb_status)
+
+    short_name = symbol.replace("NSE:", "").replace("-EQ", "")
+    candle_date = df["datetime"].iloc[-1].strftime("%Y-%m-%d") if "datetime" in df.columns else datetime.now(IST).strftime("%Y-%m-%d")
+
+    return {
+        "Date": candle_date,
+        "Direction": direction,
+        "Stock": short_name,
+        "Sector": sector,
+        "Close": round(c_last, 2),
+        "Chg_%": pct_change,
+        "Vol_20D_x": vol_ratio_20d,
+        "Vol_vs_Prev_x": vol_vs_prev,
+        "RSI_14": rsi_14,
+        "ADX_14": adx_14,
+        "ATR_%": atr_pct,
+        "Move_x_ATR": move_vs_atr,
+        "Body_%": body_pct,
+        "Close_Strength_%": close_loc_pct,
+        "EMA_20": round(ema20, 2),
+        "EMA_50": round(ema50, 2),
+        "Dist_EMA20_%": dist_ema20_pct,
+        "EMA_Trend": ema_status,
+        "MACD_Hist": hist_val,
+        "MACD_Signal": macd_status,
+        "BB_Status": bb_status,
+        "20D_Breakout": level_break,
+        "Exact_Parameters": " | ".join(matched_params) if matched_params else f"Chg {pct_change}% | RSI {rsi_14}",
+        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}",
+    }
+
+
+def summarize_exact_winning_parameters(df_movers: pd.DataFrame) -> pd.DataFrame:
+    """
+    आजच्या किंवा ऐतिहासिक स्ट्राँग Bullish/Bearish स्टॉक्समधून सरासरी आणि किमान/कमाल
+    एक्झॅक्ट टेक्निकल पॅरामीटर्स (Parameter Benchmark Table) तयार करते.
+    """
+    if df_movers is None or df_movers.empty:
+        return pd.DataFrame()
+
+    rows = []
+    for label, sub in [
+        ("🟢 Strong Bullish Stocks", df_movers[df_movers["Chg_%"] > 0]),
+        ("🔴 Strong Bearish Stocks", df_movers[df_movers["Chg_%"] < 0]),
+    ]:
+        if sub.empty:
+            continue
+        rows.append({
+            "Category": label,
+            "Stock_Count": len(sub),
+            "Avg_Move_%": f"{sub['Chg_%'].mean():+.2f}%",
+            "Optimal_RSI_Range": f"{sub['RSI_14'].quantile(0.25):.1f} - {sub['RSI_14'].quantile(0.75):.1f} (Avg: {sub['RSI_14'].mean():.1f})",
+            "Min_Vol_Spike (20D)": f"Median: {sub['Vol_20D_x'].median():.2f}x (P25: {sub['Vol_20D_x'].quantile(0.25):.2f}x)",
+            "Optimal_ADX_14": f"Avg: {sub['ADX_14'].mean():.1f} (Min P25: {sub['ADX_14'].quantile(0.25):.1f})",
+            "Candle_Body_%": f"Avg: {sub['Body_%'].mean():.1f}%",
+            "Move_vs_ATR": f"Avg: {sub['Move_x_ATR'].mean():.2f}x ATR",
+            "20D_Breakout_%": f"{round((sub['20D_Breakout'] != 'Range Move').mean() * 100, 1)}% स्टॉक्समध्ये",
+            "BB_Breakout_%": f"{round((sub['BB_Status'] != 'Inside BB').mean() * 100, 1)}% स्टॉक्समध्ये",
+        })
+    return pd.DataFrame(rows)
+
+
 def get_prev_and_today_ohlcv(df):
     if df is None or len(df) < 2:
         return {}
@@ -878,11 +1128,12 @@ with st.expander("🔑 Fyers Daily Auto-Login & Telegram Alert Settings", expand
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-tab_oi, tab_candle, tab_n500, tab_news = st.tabs([
+tab_oi, tab_candle, tab_n500, tab_eod_tech, tab_news = st.tabs([
     "📊 1. Index CIO 15m Tracker (Nifty/BNF/Sensex)",
     "🕯️ 2. 1D Candlestick + 5m Confirmation",
     "🎯 3. Nifty 500 Exact Screener",
-    "📰 4. Daily National, International & Weekend News",
+    "📈 4. Daily EOD Strong Movers & Exact Technical Parameters",
+    "📰 5. Daily National, International & Weekend News",
 ])
 
 # ==========================================
@@ -1311,6 +1562,217 @@ with tab_n500:
                         st.toast("📲 Nifty 500 अलर्ट Telegram वर पाठवला!")
             else:
                 st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
+
+# ==========================================
+# TAB 4: DAILY EOD STRONG BULLISH / BEARISH TECHNICAL ANALYSIS & EXACT PARAMETERS
+# ==========================================
+with tab_eod_tech:
+    st.subheader("📈 दररोज मार्केट बंद झाल्यानंतर (EOD) Strong Bullish / Bearish स्टॉक टेक्निकल अनालिसिस")
+    st.markdown(
+        "हा टॅब **दररोज मार्केट बंद झाल्यानंतर (3:30 PM IST नंतर)** स्ट्राँग Bullish किंवा Bearish मुव्हमेंट केलेल्या स्टॉक्सचे "
+        "**संपूर्ण टेक्निकल पॅरामीटर्स (RSI 14, ADX 14, EMA 20/50, MACD, ATR%, Bollinger Bands, Volume Spike, Body%)** "
+        "तपासतो, प्रत्येक दिवसाचा रेकॉर्ड सेव्ह करतो आणि पुढील स्क्रीनिंगसाठी **एक्झॅक्ट पॅरामीटर्स काय वापरावेत** याचा तक्ता देतो."
+    )
+
+    now_eod = datetime.now(IST)
+    is_closed, close_status_msg = is_after_market_close_ist(now_eod)
+    if is_closed:
+        st.success(f"✅ {close_status_msg}")
+    else:
+        st.info(f"🕒 {close_status_msg}")
+
+    c_eod1, c_eod2, c_eod3, c_eod4 = st.columns(4)
+    with c_eod1:
+        eod_universe_choice = st.selectbox(
+            "स्टॉक युनिव्हर्स निवडा",
+            ["F&O Stocks (fno_stocks.csv)", "Nifty 500 Stocks (nifty500_stocks.csv)"],
+            key="eod_univ"
+        )
+    with c_eod2:
+        eod_min_move = st.slider("किमान स्ट्राँग मुव्हमेंट (% ±)", 1.5, 10.0, 3.0, 0.5, key="eod_move_pct")
+    with c_eod3:
+        eod_min_vol = st.slider("किमान Volume Spike (x 20D Avg)", 0.8, 5.0, 1.2, 0.1, key="eod_vol_mult")
+    with c_eod4:
+        eod_auto_after_close = st.toggle(
+            "⏰ 3:30 PM नंतर Auto-Update चालू ठेवा",
+            value=False,
+            key="eod_auto_toggle",
+            help="हा टॅब उघडा ठेवल्यास मार्केट बंद होताच (3:30 PM IST नंतर) आजचा डेटा आपोआप अपडेट होईल."
+        )
+
+    def execute_eod_technical_analysis(univ_choice, min_move_pct, min_vol_x, send_tg=False):
+        current_store = load_store()
+        tok_ok, tok_msg = is_fyers_token_active(current_store)
+        active_token = current_store.get("access_token", "").strip()
+        active_cid = current_store.get("client_id", "").strip()
+
+        if not tok_ok or not active_token or not active_cid:
+            st.warning(f"⚠️ {tok_msg} कृपया वर जाऊन Fyers लॉगिन करा आणि आजचा Access Token जनरेट करा.")
+            return
+
+        if univ_choice.startswith("Nifty 500"):
+            csv_file = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
+            target_universe = load_stock_universe(csv_file)
+        else:
+            target_universe = load_stock_universe("fno_stocks.csv")
+
+        fyers_eod = get_fyers_client(active_cid, active_token)
+        eod_hits = []
+        progress_eod = st.progress(0)
+        status_eod = st.empty()
+        total_u = len(target_universe)
+
+        for idx, (fyers_sym, short_name, sector) in enumerate(target_universe, start=1):
+            status_eod.text(f"EOD टेक्निकल तपासणी: {short_name} ({idx}/{total_u})")
+            try:
+                df_d = get_candles(fyers_eod, fyers_sym, "D", 220)
+                if df_d is not None and not df_d.empty:
+                    tech_row = compute_eod_technical_profile(fyers_sym, sector, df_d, min_move_pct=min_move_pct)
+                    if tech_row and tech_row["Vol_20D_x"] >= min_vol_x:
+                        eod_hits.append(tech_row)
+            except Exception:
+                pass
+
+            if idx % 10 == 0:
+                time.sleep(0.18)
+            progress_eod.progress(idx / total_u)
+
+        progress_eod.empty()
+        status_eod.empty()
+
+        if eod_hits:
+            df_eod = pd.DataFrame(eod_hits).sort_values(by="Chg_%", ascending=False).reset_index(drop=True)
+            trade_date = str(df_eod["Date"].iloc[0])
+
+            # दररोजचा EOD इतिहास फाइलमध्ये सेव्ह करा
+            hist_data = load_eod_tech_history()
+            hist_data[trade_date] = {
+                "updated_at_ist": datetime.now(IST).strftime("%Y-%m-%d %I:%M %p IST"),
+                "universe": univ_choice,
+                "min_move_pct": min_move_pct,
+                "records": df_eod.to_dict(orient="records"),
+            }
+            save_eod_tech_history(hist_data)
+            st.success(f"🎉 दिनांक **{trade_date}** साठी एकूण **{len(df_eod)}** स्ट्राँग मुव्हमेंट स्टॉक्सचे EOD टेक्निकल अनालिसिस अपडेट व सेव्ह झाले!")
+
+            if send_tg:
+                bull_top = df_eod[df_eod["Chg_%"] > 0].head(8)
+                bear_top = df_eod[df_eod["Chg_%"] < 0].tail(8).iloc[::-1]
+                tg_lines = [f"📈 EOD STRONG MOVERS & PARAMETERS ({trade_date})
+"]
+                if not bull_top.empty:
+                    tg_lines.append("🟢 Top Strong Bullish:")
+                    for _, r in bull_top.iterrows():
+                        tg_lines.append(
+                            f"• {r['Stock']} ({r['Chg_%']:+.2f}%) | RSI:{r['RSI_14']} | ADX:{r['ADX_14']} | Vol:{r['Vol_20D_x']}x | {r['Exact_Parameters']}"
+                        )
+                if not bear_top.empty:
+                    tg_lines.append("
+🔴 Top Strong Bearish:")
+                    for _, r in bear_top.iterrows():
+                        tg_lines.append(
+                            f"• {r['Stock']} ({r['Chg_%']:+.2f}%) | RSI:{r['RSI_14']} | ADX:{r['ADX_14']} | Vol:{r['Vol_20D_x']}x | {r['Exact_Parameters']}"
+                        )
+                if send_telegram_alert("
+".join(tg_lines), tg_bot_token, tg_chat_id):
+                    st.toast("📲 EOD Strong Movers अलर्ट Telegram वर पाठवला!")
+        else:
+            st.info("निवडलेल्या निकषानुसार कोणताही स्ट्राँग मुव्हमेंट स्टॉक आढळला नाही. किमान मुव्हमेंट % थोडा कमी करून तपासा.")
+
+    if eod_auto_after_close:
+        @st.fragment(run_every=600)
+        def auto_eod_market_close_runner():
+            now_chk = datetime.now(IST)
+            closed_ok, _ = is_after_market_close_ist(now_chk)
+            today_key = now_chk.strftime("%Y-%m-%d")
+            hist_existing = load_eod_tech_history()
+            if closed_ok and today_key not in hist_existing:
+                st.info("⏰ मार्केट बंद झाले आहे (3:30 PM IST नंतर). आजचा EOD टेक्निकल डेटा आपोआप अपडेट करत आहे...")
+                execute_eod_technical_analysis(eod_universe_choice, eod_min_move, eod_min_vol, send_tg=auto_tg_send)
+            elif today_key in hist_existing:
+                st.caption(f"✅ आजचा ({today_key}) EOD डेटा आधीच अपडेट झालेला आहे (वेळ: {hist_existing[today_key].get('updated_at_ist', '')}).")
+            else:
+                st.caption(f"⏳ 3:30 PM IST वाजता मार्केट बंद झाल्यानंतर ऑटो-अपडेट सुरू होईल (सध्याची वेळ: {now_chk.strftime('%I:%M %p IST')}).")
+
+        auto_eod_market_close_runner()
+
+    btn_col1, btn_col2 = st.columns([2, 1])
+    with btn_col1:
+        run_eod_now = st.button("📊 आत्ता EOD टेक्निकल अनालिसिस रन करा आणि अपडेट करा", type="primary", key="run_eod_btn")
+    with btn_col2:
+        if not is_closed:
+            st.caption("टीप: 3:30 PM पूर्वी रन केल्यास Live इंट्रा-डे डेटावर तात्पुरते विश्लेषण दिसेल; 3:30 PM नंतर अंतिम EOD क्लोज डेटा सेव्ह होईल.")
+
+    if run_eod_now:
+        execute_eod_technical_analysis(eod_universe_choice, eod_min_move, eod_min_vol, send_tg=auto_tg_send)
+
+    # सेव्ह केलेला दैनंदिन इतिहास आणि एक्झॅक्ट पॅरामीटर्स विश्लेषण दाखवा
+    saved_eod_hist = load_eod_tech_history()
+    if saved_eod_hist:
+        available_dates = sorted(saved_eod_hist.keys(), reverse=True)
+        st.divider()
+        sel_date = st.selectbox("📅 दिनांक निवडा (Saved Daily EOD Reports):", available_dates, index=0, key="eod_date_select")
+        day_entry = saved_eod_hist[sel_date]
+        st.caption(f"शेवटचे अपडेट: **{day_entry.get('updated_at_ist', '-')}** | युनिव्हर्स: **{day_entry.get('universe', '-')}**")
+
+        df_day = pd.DataFrame(day_entry.get("records", []))
+        if not df_day.empty:
+            st.subheader("🎯 निष्कर्ष: आजच्या Strong Moves साठी एक्झॅक्ट पॅरामीटर्स काय वापरावेत? (Parameter Benchmark)")
+            df_bench = summarize_exact_winning_parameters(df_day)
+            if not df_bench.empty:
+                st.dataframe(df_bench, use_container_width=True, hide_index=True)
+
+            # सर्व सेव्ह केलेल्या दिवसांचा एकत्रित पॅरामीटर ट्रेंड (Multi-Day Consistency)
+            if len(available_dates) > 1:
+                all_hist_rows = []
+                for d_k in available_dates:
+                    all_hist_rows.extend(saved_eod_hist[d_k].get("records", []))
+                df_all_days = pd.DataFrame(all_hist_rows)
+                if not df_all_days.empty:
+                    with st.expander(f"📚 सर्व {len(available_dates)} दिवसांचा एकत्रित पॅरामीटर अभ्यास (Cumulative Exact Parameters)", expanded=False):
+                        df_cum_bench = summarize_exact_winning_parameters(df_all_days)
+                        st.dataframe(df_cum_bench, use_container_width=True, hide_index=True)
+
+            st.divider()
+            col_ebull, col_ebear = st.columns(2)
+            df_bull_eod = df_day[df_day["Chg_%"] > 0].sort_values(by="Chg_%", ascending=False)
+            df_bear_eod = df_day[df_day["Chg_%"] < 0].sort_values(by="Chg_%", ascending=True)
+
+            with col_ebull:
+                st.markdown(f"### 🟢 Strong Bullish स्टॉक्स ({len(df_bull_eod)})")
+                if not df_bull_eod.empty:
+                    st.dataframe(
+                        df_bull_eod,
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info("या दिवशी Strong Bullish स्टॉक आढळला नाही.")
+
+            with col_ebear:
+                st.markdown(f"### 🔴 Strong Bearish स्टॉक्स ({len(df_bear_eod)})")
+                if not df_bear_eod.empty:
+                    st.dataframe(
+                        df_bear_eod,
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info("या दिवशी Strong Bearish स्टॉक आढळला नाही.")
+
+            csv_bytes = df_day.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label=f"⬇️ {sel_date} चा EOD Technical Report (CSV) डाउनलोड करा",
+                data=csv_bytes,
+                file_name=f"eod_strong_movers_{sel_date}.csv",
+                mime="text/csv",
+                key="dl_eod_csv"
+            )
+    else:
+        st.info("अद्याप कोणताही EOD रेकॉर्ड सेव्ह केलेला नाही. मार्केट बंद झाल्यानंतर (3:30 PM IST नंतर) वरील बटणावर क्लिक करून आजचा पहिला डेटा जनरेट करा.")
+
 
 # ==========================================
 # TAB 4 (सगळ्यात शेवटी): DAILY NATIONAL, INTERNATIONAL & WEEKEND NEWS
