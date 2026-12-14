@@ -1658,8 +1658,7 @@ with tab_eod_tech:
             if send_tg:
                 bull_top = df_eod[df_eod["Chg_%"] > 0].head(8)
                 bear_top = df_eod[df_eod["Chg_%"] < 0].tail(8).iloc[::-1]
-                tg_lines = [f"📈 EOD STRONG MOVERS & PARAMETERS ({trade_date})
-"]
+                tg_lines = [f"📈 EOD STRONG MOVERS & PARAMETERS ({trade_date})\n"]
                 if not bull_top.empty:
                     tg_lines.append("🟢 Top Strong Bullish:")
                     for _, r in bull_top.iterrows():
@@ -1667,14 +1666,12 @@ with tab_eod_tech:
                             f"• {r['Stock']} ({r['Chg_%']:+.2f}%) | RSI:{r['RSI_14']} | ADX:{r['ADX_14']} | Vol:{r['Vol_20D_x']}x | {r['Exact_Parameters']}"
                         )
                 if not bear_top.empty:
-                    tg_lines.append("
-🔴 Top Strong Bearish:")
+                    tg_lines.append("\n🔴 Top Strong Bearish:")
                     for _, r in bear_top.iterrows():
                         tg_lines.append(
                             f"• {r['Stock']} ({r['Chg_%']:+.2f}%) | RSI:{r['RSI_14']} | ADX:{r['ADX_14']} | Vol:{r['Vol_20D_x']}x | {r['Exact_Parameters']}"
                         )
-                if send_telegram_alert("
-".join(tg_lines), tg_bot_token, tg_chat_id):
+                if send_telegram_alert("\n".join(tg_lines), tg_bot_token, tg_chat_id):
                     st.toast("📲 EOD Strong Movers अलर्ट Telegram वर पाठवला!")
         else:
             st.info("निवडलेल्या निकषानुसार कोणताही स्ट्राँग मुव्हमेंट स्टॉक आढळला नाही. किमान मुव्हमेंट % थोडा कमी करून तपासा.")
