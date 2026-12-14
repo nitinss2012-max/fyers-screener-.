@@ -89,28 +89,25 @@ def classify_headline_sentiment(headline):
     return "⚪ Neutral", 0
 
 
-def build_readable_links(clean_title, source_name, rss_link):
+def build_readable_link(clean_title, source_name, rss_link):
     search_q = urllib.parse.quote(f"{clean_title} {source_name}")
     english_article_url = f"https://www.google.com/search?q={search_q}&tbm=nws"
     if rss_link and "news.google.com" not in rss_link:
         english_article_url = rss_link
-    marathi_news_url = f"https://news.google.com/search?q={urllib.parse.quote(clean_title)}&hl=mr&gl=IN&ceid=IN:mr"
-    return english_article_url, marathi_news_url
+    return english_article_url
 
 
 @st.cache_data(ttl=1800)
-def fetch_stock_news(symbol_name, weekend_only=False):
+def fetch_stock_news(symbol_name, days_window=7):
     try:
-        query = urllib.parse.quote(f"{symbol_name} stock news -upstox -groww -angelone")
+        query = urllib.parse.quote(f"{symbol_name} stock market news when:{days_window}d -upstox -groww -angelone")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
         resp = requests.get(url, timeout=6)
         if resp.status_code == 200:
             root = ET.fromstring(resp.content)
             items = root.findall(".//item")[:10]
             now_ist = datetime.now(IST)
-            days_since_sat = (now_ist.weekday() - 5) % 7
-            sat_start = (now_ist - timedelta(days=days_since_sat)).replace(hour=0, minute=0, second=0, microsecond=0)
-            sun_end = sat_start + timedelta(days=2)
+            cutoff_dt = now_ist - timedelta(days=days_window)
 
             news_list = []
             for item in items:
@@ -127,25 +124,26 @@ def fetch_stock_news(symbol_name, weekend_only=False):
                 if any(b in combined_check for b in BLOCKED_SOURCES):
                     continue
 
-                sentiment_label, _ = classify_headline_sentiment(raw_title)
-                eng_link, mar_link = build_readable_links(raw_title, source_name, rss_link)
-
-                if weekend_only and pub_raw:
+                pub_ist_str = pub_raw
+                if pub_raw:
                     try:
                         dt_pub = parsedate_to_datetime(pub_raw).astimezone(IST)
-                        if not (sat_start <= dt_pub <= sun_end):
+                        if dt_pub < cutoff_dt:
                             continue
+                        pub_ist_str = dt_pub.strftime("%a, %d-%b %I:%M %p")
                     except Exception:
                         pass
+
+                sentiment_label, _ = classify_headline_sentiment(raw_title)
+                eng_link = build_readable_link(raw_title, source_name, rss_link)
 
                 news_list.append({
                     "title": raw_title,
                     "source": source_name,
                     "link": rss_link,
-                    "published": pub_raw,
+                    "published": pub_ist_str,
                     "sentiment": sentiment_label,
                     "eng_link": eng_link,
-                    "mar_link": mar_link,
                     "check": combined_check,
                 })
             return news_list
@@ -225,8 +223,124 @@ def get_candles(fyers, symbol, resolution, days_back):
     return pd.DataFrame()
 
 
-def fetch_fyers_history_df(fyers, symbol, resolution="D", days_back=240):
+def fetch_fyers_history_df(fyers, symbol, resolution="D", days_back=280):
     return get_candles(fyers, symbol, resolution, days_back)
+
+
+def compute_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    rsi = 100 - (100 / (1 + rs))
+    return rsi.fillna(50.0)
+
+
+def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
+    """Fetch Option Chain from Fyers and calculate Support & Resistance via Change in OI."""
+    try:
+        res = fyers.optionchain(data={"symbol": index_symbol, "strikecount": strike_count, "timestamp": ""})
+        if res.get("s") != "ok" or "data" not in res:
+            return None, f"API Error: {res.get('message', res)}"
+
+        oc_data = res["data"]
+        options_chain = oc_data.get("optionsChain", [])
+        if not options_chain:
+            return None, "Option chain data उपलब्ध नाही."
+
+        spot_ltp = None
+        strikes_map = {}
+
+        for row in options_chain:
+            opt_type = str(row.get("option_type", "")).upper()
+            strike = row.get("strike_price")
+            if opt_type == "" or strike in (-1, 0, None):
+                if row.get("ltp"):
+                    spot_ltp = float(row["ltp"])
+                continue
+
+            strike = float(strike)
+            if strike not in strikes_map:
+                strikes_map[strike] = {
+                    "Strike": strike,
+                    "CE_OI": 0,
+                    "CE_Chg_OI": 0,
+                    "CE_LTP": 0.0,
+                    "PE_OI": 0,
+                    "PE_Chg_OI": 0,
+                    "PE_LTP": 0.0,
+                }
+
+            oi_val = int(row.get("oi", 0) or 0)
+            oich_val = int(row.get("oich", 0) or 0)
+            ltp_val = float(row.get("ltp", 0.0) or 0.0)
+
+            if opt_type == "CE":
+                strikes_map[strike]["CE_OI"] = oi_val
+                strikes_map[strike]["CE_Chg_OI"] = oich_val
+                strikes_map[strike]["CE_LTP"] = ltp_val
+            elif opt_type == "PE":
+                strikes_map[strike]["PE_OI"] = oi_val
+                strikes_map[strike]["PE_Chg_OI"] = oich_val
+                strikes_map[strike]["PE_LTP"] = ltp_val
+
+        if not strikes_map:
+            return None, "Strike data रिकामा आहे."
+
+        df_oc = pd.DataFrame(sorted(strikes_map.values(), key=lambda x: x["Strike"]))
+        if spot_ltp is None:
+            spot_ltp = float(df_oc["Strike"].median())
+
+        # Resistance = Strike with highest positive Call Change in OI (Call Writing)
+        ce_pos = df_oc[df_oc["CE_Chg_OI"] > 0]
+        if not ce_pos.empty:
+            res_row = ce_pos.loc[ce_pos["CE_Chg_OI"].idxmax()]
+            res2_df = ce_pos.sort_values("CE_Chg_OI", ascending=False)
+            res2_strike = res2_df.iloc[1]["Strike"] if len(res2_df) > 1 else res_row["Strike"]
+        else:
+            res_row = df_oc.loc[df_oc["CE_OI"].idxmax()]
+            res2_strike = res_row["Strike"]
+
+        # Support = Strike with highest positive Put Change in OI (Put Writing)
+        pe_pos = df_oc[df_oc["PE_Chg_OI"] > 0]
+        if not pe_pos.empty:
+            sup_row = pe_pos.loc[pe_pos["PE_Chg_OI"].idxmax()]
+            sup2_df = pe_pos.sort_values("PE_Chg_OI", ascending=False)
+            sup2_strike = sup2_df.iloc[1]["Strike"] if len(sup2_df) > 1 else sup_row["Strike"]
+        else:
+            sup_row = df_oc.loc[df_oc["PE_OI"].idxmax()]
+            sup2_strike = sup_row["Strike"]
+
+        total_ce_chg = int(df_oc["CE_Chg_OI"].sum())
+        total_pe_chg = int(df_oc["PE_Chg_OI"].sum())
+        pcr_chg = round(total_pe_chg / total_ce_chg, 2) if total_ce_chg != 0 else 0.0
+
+        if total_pe_chg > total_ce_chg * 1.15:
+            oi_trend = "🟢 Bullish (Put Writing जास्त)"
+        elif total_ce_chg > total_pe_chg * 1.15:
+            oi_trend = "🔴 Bearish (Call Writing जास्त)"
+        else:
+            oi_trend = "🟡 Sideways / Range-Bound"
+
+        summary = {
+            "spot": round(spot_ltp, 2),
+            "resistance_1": res_row["Strike"],
+            "res1_chg_oi": int(res_row["CE_Chg_OI"]),
+            "resistance_2": res2_strike,
+            "support_1": sup_row["Strike"],
+            "sup1_chg_oi": int(sup_row["PE_Chg_OI"]),
+            "support_2": sup2_strike,
+            "total_ce_chg": total_ce_chg,
+            "total_pe_chg": total_pe_chg,
+            "pcr_chg": pcr_chg,
+            "trend": oi_trend,
+            "df_oc": df_oc,
+        }
+        return summary, None
+    except Exception as e:
+        return None, str(e)
 
 
 def evaluate_nifty500_stock(
@@ -234,43 +348,114 @@ def evaluate_nifty500_stock(
     df,
     min_price=50.0,
     max_price=50000.0,
-    min_vol_ratio=1.5,
+    min_vol_ratio=1.0,
     min_turnover=5_00_00_000,
-    retest_tolerance=0.015,
+    support_tol=0.02,
 ):
-    if df is None or df.empty or len(df) < 30:
+    """
+    Implements the 5-step technical rules from the uploaded table:
+    1. Support Zone: Yesterday's Low within 2% of 200 EMA (or 50 EMA) & Close above support
+    2. Bullish Pattern: Yesterday's candle is green (Close > Open) with Hammer or Bullish Engulfing
+    3. Follow-through Candle: Today's Latest Close > Yesterday's High (Prev High)
+    4. Volume Support: Today's Volume > 20 SMA Volume (and >= min_vol_ratio)
+    5. RSI & Trend: Yesterday's RSI(14) between 30 and 48, Today's RSI > Yesterday's RSI, and 10 EMA > 30 EMA
+    """
+    if df is None or df.empty or len(df) < 55:
         return None
 
-    last = df.iloc[-1]
-    close_p = float(last["close"])
-    vol_last = float(last["volume"])
-    turnover = close_p * vol_last
+    df = df.copy()
+    df["EMA_10"] = df["close"].ewm(span=10, adjust=False).mean()
+    df["EMA_30"] = df["close"].ewm(span=30, adjust=False).mean()
+    df["EMA_50"] = df["close"].ewm(span=50, adjust=False).mean()
+    df["EMA_200"] = df["close"].ewm(span=200, adjust=False).mean()
+    df["VOL_SMA_20"] = df["volume"].rolling(20).mean()
+    df["RSI_14"] = compute_rsi(df["close"], 14)
 
-    if not (min_price <= close_p <= max_price):
+    c_prev2 = df.iloc[-3]   # Day before yesterday (for Engulfing reference)
+    c_yest = df.iloc[-2]    # कालची कॅन्डल (Yesterday)
+    c_today = df.iloc[-1]   # आजची कॅन्डल (Today / Latest)
+
+    close_today = float(c_today["close"])
+    vol_today = float(c_today["volume"])
+    turnover = close_today * vol_today
+
+    if not (min_price <= close_today <= max_price):
         return None
     if turnover < min_turnover:
         return None
 
-    avg_vol = float(df["volume"].iloc[-21:-1].mean())
-    vol_ratio = round(vol_last / avg_vol, 2) if avg_vol > 0 else 0.0
+    # --- नियम १: सपोर्ट झोन (कालचा Low 200 EMA किंवा 50 EMA च्या 2% च्या आत आणि क्लोजिंग सपोर्टच्या वर) ---
+    y_low = float(c_yest["low"])
+    y_close = float(c_yest["close"])
+    y_open = float(c_yest["open"])
+    y_high = float(c_yest["high"])
+    ema50_y = float(c_yest["EMA_50"])
+    ema200_y = float(c_yest["EMA_200"])
+
+    near_50 = abs(y_low - ema50_y) / ema50_y <= support_tol and y_close >= ema50_y * (1 - support_tol * 0.5)
+    near_200 = (len(df) >= 150) and (abs(y_low - ema200_y) / ema200_y <= support_tol) and (y_close >= ema200_y * (1 - support_tol * 0.5))
+
+    if not (near_50 or near_200):
+        return None
+    support_used = "200 EMA" if near_200 else "50 EMA"
+
+    # --- नियम २: बुलीश पॅटर्न (कालची कॅन्डल हिरवी Close > Open असून Hammer किंवा Bullish Engulfing) ---
+    if not (y_close > y_open):
+        return None
+
+    y_range = y_high - y_low
+    if y_range <= 0:
+        return None
+    y_body = y_close - y_open
+    y_lower_wick = y_open - y_low
+    y_upper_wick = y_high - y_close
+
+    is_hammer = (y_lower_wick >= y_body * 1.8) and (y_upper_wick <= y_body * 0.5)
+    is_engulfing = (
+        (float(c_prev2["close"]) < float(c_prev2["open"]))
+        and (y_open <= float(c_prev2["close"]))
+        and (y_close >= float(c_prev2["open"]))
+    )
+
+    if not (is_hammer or is_engulfing):
+        return None
+    pattern_matched = "Bullish Engulfing" if is_engulfing else "Hammer"
+
+    # --- नियम ३: फॉलो-थ्रू कॅन्डल (आजची बंद किंमत Latest Close > कालच्या सर्वोच्च किंमतीच्या Prev High) ---
+    if not (close_today > y_high):
+        return None
+
+    # --- नियम ४: व्हॉल्यूम पाठबळ (आजचा व्हॉल्यूम > 20 SMA Volume) ---
+    vol_sma20 = float(c_today["VOL_SMA_20"]) if pd.notna(c_today["VOL_SMA_20"]) else 0.0
+    if vol_sma20 <= 0 or vol_today <= vol_sma20:
+        return None
+    vol_ratio = round(vol_today / vol_sma20, 2)
     if vol_ratio < min_vol_ratio:
         return None
 
-    lookback = df.iloc[-127:-1] if len(df) >= 127 else df.iloc[:-1]
-    six_m_high = float(lookback["high"].max()) if not lookback.empty else close_p
+    # --- नियम ५: RSI आणि ट्रेंड (कालचा RSI 30 ते 48 दरम्यान, आजचा RSI > कालचा RSI, आणि 10 EMA > 30 EMA) ---
+    rsi_yest = float(c_yest["RSI_14"])
+    rsi_today = float(c_today["RSI_14"])
+    ema10_today = float(c_today["EMA_10"])
+    ema30_today = float(c_today["EMA_30"])
 
-    broke_high = close_p >= six_m_high * (1.0 - retest_tolerance)
-    near_retest = abs(close_p - six_m_high) / six_m_high <= retest_tolerance if six_m_high > 0 else False
-    if not (broke_high or near_retest):
+    if not (30.0 <= rsi_yest <= 48.0):
+        return None
+    if not (rsi_today > rsi_yest):
+        return None
+    if not (ema10_today > ema30_today):
         return None
 
     short_sym = symbol.replace("NSE:", "").replace("-EQ", "")
-    news_items = fetch_stock_news(short_sym, weekend_only=False)
+    news_items = fetch_stock_news(short_sym, days_window=7)
     news_sentiment = news_items[0]["sentiment"] if news_items else "⚪ Neutral"
 
     return {
-        "Close": round(close_p, 2),
-        "6M_High": round(six_m_high, 2),
+        "Close": round(close_today, 2),
+        "Prev_High": round(y_high, 2),
+        "Support_EMA": support_used,
+        "Yest_Pattern": pattern_matched,
+        "RSI_Yest_to_Now": f"{round(rsi_yest, 1)} → {round(rsi_today, 1)}",
         "Vol_Spike_x": vol_ratio,
         "Turnover_Cr": round(turnover / 1_00_00_000, 2),
         "News Sentiment": news_sentiment,
@@ -445,13 +630,81 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-tab1, tab2, tab3 = st.tabs([
-    "🕯️ 1D Candlestick + 5m Confirmation",
-    "📰 शनिवार-रविवार न्यूज (सोमवार Bullish/Bearish संभाव्यता)",
+# टॅब क्रमांक: १) Index OI Support/Resistance, २) FnO, ३) Nifty 500, ४) News (शेवटी)
+tab_indices, tab_fno, tab_n500, tab_news = st.tabs([
+    "📈 Nifty, BankNifty & Sensex (OI Support & Resistance)",
+    "🕯️ FnO (1D Candlestick + 5m Confirmation)",
     "🎯 Nifty 500 Exact Screener",
+    "📰 Stock Market News (Mon–Sun)",
 ])
 
-with tab1:
+# ==============================================================================
+# TAB 1: NIFTY, BANKNIFTY, SENSEX - CHANGE IN OI SUPPORT & RESISTANCE (15m AUTO)
+# ==============================================================================
+with tab_indices:
+    st.subheader("📈 Nifty 50, BankNifty & Sensex — Change in OI Support & Resistance")
+    st.caption("Call Change in OI (Call Writing) वरून Strong Resistance आणि Put Change in OI (Put Writing) वरून Strong Support दर १५ मिनिटांनी ऑटोमॅटिक अपडेट होतो.")
+
+    col_oi1, col_oi2, col_oi3 = st.columns([2, 1, 1])
+    with col_oi1:
+        auto_refresh_15m = st.toggle("🔄 दर १५ मिनिटांनी ऑटो-अपडेट सुरू ठेवा (Auto-Refresh every 15 mins)", value=True)
+    with col_oi2:
+        strike_depth = st.selectbox("Strikes Range (±)", [8, 10, 12, 15], index=2)
+    with col_oi3:
+        manual_oi_refresh = st.button("⚡ आताच अपडेट करा", use_container_width=True)
+
+    @st.fragment(run_every=900 if auto_refresh_15m else None)
+    def render_indices_oi_dashboard():
+        current_store = load_store()
+        active_token = current_store.get("access_token", "").strip()
+        active_cid = current_store.get("client_id", "").strip()
+        now_label = datetime.now(IST).strftime("%d-%b-%Y %I:%M:%S %p IST")
+
+        if not active_token or not active_cid:
+            st.warning("⚠️ Live Option Chain डेटा मिळवण्यासाठी कृपया वर जाऊन Fyers Access Token जनरेट करा.")
+            return
+
+        st.info(f"🕒 शेवटचा अपडेट: **{now_label}** (पुढील ऑटो-अपडेट १५ मिनिटांनी)")
+        fyers_oi = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+
+        indices_config = [
+            ("NIFTY 50", "NSE:NIFTY50-INDEX"),
+            ("BANKNIFTY", "NSE:NIFTYBANK-INDEX"),
+            ("SENSEX", "BSE:SENSEX-INDEX"),
+        ]
+
+        cols = st.columns(3)
+        detailed_tables = {}
+
+        for idx_i, (label, sym) in enumerate(indices_config):
+            with cols[idx_i]:
+                st.markdown(f"### {label}")
+                summary, err = fetch_index_oi_sr(fyers_oi, sym, strike_count=strike_depth)
+                if err:
+                    st.error(f"{label}: {err}")
+                else:
+                    st.metric(label="Spot LTP", value=f"{summary['spot']:,.2f}", delta=summary["trend"])
+                    st.error(f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  
+(CE Chg OI: {summary['res1_chg_oi']:+,} | R2: {int(summary['resistance_2']):,})")
+                    st.success(f"🟢 **Support 1:** {int(summary['support_1']):,}  
+(PE Chg OI: {summary['sup1_chg_oi']:+,} | S2: {int(summary['support_2']):,})")
+                    st.caption(f"Chg OI PCR: **{summary['pcr_chg']}** | Total CE Chg: {summary['total_ce_chg']:+,} | PE Chg: {summary['total_pe_chg']:+,}")
+                    detailed_tables[label] = summary["df_oc"]
+
+        if detailed_tables:
+            st.divider()
+            st.markdown("#### 📊 Strike-wise Change in OI तक्ता")
+            sub_tabs = st.tabs(list(detailed_tables.keys()))
+            for s_tab, (label, df_oc) in zip(sub_tabs, detailed_tables.items()):
+                with s_tab:
+                    st.dataframe(df_oc, use_container_width=True, hide_index=True)
+
+    render_indices_oi_dashboard()
+
+# ==============================================================================
+# TAB 2: FnO (1D Candlestick + 5m Confirmation)
+# ==============================================================================
+with tab_fno:
     col1, col2, col3 = st.columns(3)
     with col1:
         min_vol_mult = st.slider("1D किमान व्हॉल्यूम (सरासरीच्या पट)", 1.0, 3.0, 1.3, 0.1)
@@ -569,73 +822,18 @@ with tab1:
             else:
                 st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
 
-with tab2:
-    st.markdown("या टॅबमध्ये **शनिवार व रविवारच्या** ताज्या बातम्या तपासून सोमवारी कोणत्या F&O स्टॉकमध्ये **Bullish** किंवा **Bearish** हालचाल होऊ शकते याचा अंदाज दिला जातो.")
-    news_limit = st.slider("किती F&O स्टॉक्सच्या शनिवार-रविवार बातम्या तपासायच्या?", 20, len(stock_list), 60, 10)
-
-    if st.button("📰 शनिवार-रविवार न्यूज स्कॅन करा (सोमवारचा अंदाज)"):
-        weekend_hits = []
-        progress_n = st.progress(0)
-        status_n = st.empty()
-
-        target_stocks = stock_list[:news_limit]
-        for idx, (_, short_name, sector) in enumerate(target_stocks):
-            status_n.text(f"शनिवार-रविवार बातम्या तपासत आहे: {short_name} ({idx + 1}/{len(target_stocks)})")
-            news_items = fetch_stock_news(short_name, weekend_only=True)
-            if news_items:
-                bull_cnt = sum(1 for n in news_items if "Bullish" in n["sentiment"])
-                bear_cnt = sum(1 for n in news_items if "Bearish" in n["sentiment"])
-
-                if bull_cnt > bear_cnt:
-                    monday_bias = "🟢 Bullish शक्यता"
-                elif bear_cnt > bull_cnt:
-                    monday_bias = "🔴 Bearish शक्यता"
-                else:
-                    monday_bias = "🟡 Mixed / Watch"
-
-                weekend_hits.append({
-                    "Monday_Outlook": monday_bias,
-                    "Stock": short_name,
-                    "Sector": sector,
-                    "Source": news_items[0]["source"],
-                    "Top_Weekend_Headline": news_items[0]["title"],
-                    "Published_IST": news_items[0]["published"],
-                    "English_News": news_items[0]["eng_link"],
-                    "Marathi_News": news_items[0]["mar_link"],
-                    "All_News": news_items
-                })
-            progress_n.progress((idx + 1) / len(target_stocks))
-
-        status_n.text("शनिवार-रविवार बातम्यांचे विश्लेषण पूर्ण झाले.")
-        if weekend_hits:
-            st.success(f"📌 शनिवार-रविवारच्या बातम्या असलेले {len(weekend_hits)} F&O स्टॉक्स सापडले!")
-            summary_df = pd.DataFrame(weekend_hits)[[
-                "Monday_Outlook", "Stock", "Sector", "Source", "Published_IST",
-                "Top_Weekend_Headline", "English_News", "Marathi_News"
-            ]]
-            st.dataframe(
-                summary_df,
-                column_config={
-                    "English_News": st.column_config.LinkColumn("English बातमी", display_text="Read Full (EN)"),
-                    "Marathi_News": st.column_config.LinkColumn("मराठी बातमी", display_text="मराठीत वाचा (MR)")
-                },
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.subheader("सविस्तर बातम्या (English & मराठी लिंकसह)")
-            for item in weekend_hits:
-                with st.expander(f"{item['Monday_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=True):
-                    for n in item["All_News"]:
-                        st.markdown(
-                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
-                            f"  👉 [🇬🇧 पूर्ण बातमी वाचा (English)]({n['eng_link']}) &nbsp;|&nbsp; [🇮🇳 मराठीत बातमी वाचा (Marathi)]({n['mar_link']})"
-                        )
-        else:
-            st.info("निवडलेल्या स्टॉक्ससाठी आत्तापर्यंत शनिवार-रविवारची मोठी बातमी आढळली नाही. वरचा स्लायडर वाढवून सर्व स्टॉक्स तपासा.")
-
-with tab3:
+# ==============================================================================
+# TAB 3: NIFTY 500 EXACT SCREENER (5-RULE TECHNICAL SETUP)
+# ==============================================================================
+with tab_n500:
     st.subheader("🎯 Nifty 500 Exact Stock Screener")
+    st.caption(
+        "नियम: १) कालचा Low 200 EMA किंवा 50 EMA च्या २% च्या आत व क्लोज सपोर्टवर | "
+        "२) कालची हिरवी कॅन्डल (Hammer / Bullish Engulfing) | "
+        "३) आजचा Close > कालचा High | "
+        "४) आजचा Volume > 20 SMA Volume | "
+        "५) कालचा RSI(14) ३०–४८, आजचा RSI वाढलेला व 10 EMA > 30 EMA"
+    )
 
     with st.expander("⚙️ Screener Parameters", expanded=True):
         c1, c2, c3 = st.columns(3)
@@ -643,8 +841,8 @@ with tab3:
             min_price = st.number_input("Min Price (₹)", min_value=1.0, value=50.0, step=10.0, key="n500_min_p")
             max_price = st.number_input("Max Price (₹)", min_value=10.0, value=50000.0, step=500.0, key="n500_max_p")
         with c2:
-            min_vol_ratio = st.slider("Min Volume Spike (x Avg)", 1.0, 5.0, 1.5, 0.1, key="n500_vol")
-            retest_tol_pct = st.slider("Retest Tolerance (%)", 0.5, 5.0, 1.5, 0.25, key="n500_ret")
+            min_vol_ratio = st.slider("Min Volume Multiplier (vs 20 SMA)", 1.0, 5.0, 1.0, 0.1, key="n500_vol")
+            support_tol_pct = st.slider("EMA Support Tolerance (%)", 0.5, 5.0, 2.0, 0.25, key="n500_ret")
         with c3:
             min_turnover_cr = st.number_input("Min Turnover (₹ Cr)", min_value=0.1, value=5.0, step=1.0, key="n500_turn")
             exclude_bearish = st.checkbox("Bearish News वगळा", value=True, key="n500_bear")
@@ -677,7 +875,7 @@ with tab3:
                 short_name = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else sym
                 status_box.text(f"Scanning: {short_name} ({idx}/{total})")
                 try:
-                    df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=240)
+                    df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=320)
                     if df_sym is None or df_sym.empty:
                         continue
                     row = evaluate_nifty500_stock(
@@ -687,10 +885,10 @@ with tab3:
                         max_price=max_price,
                         min_vol_ratio=min_vol_ratio,
                         min_turnover=min_turnover_cr * 1_00_00_000,
-                        retest_tolerance=retest_tol_pct / 100.0,
+                        support_tol=support_tol_pct / 100.0,
                     )
                     if row:
-                        if exclude_bearish and str(row.get("News Sentiment", "")).startswith("Bearish"):
+                        if exclude_bearish and str(row.get("News Sentiment", "")).startswith("🔴 Bearish"):
                             continue
                         row["Stock"] = short_name
                         results.append(row)
@@ -712,7 +910,107 @@ with tab3:
 
             if results:
                 df_res = pd.DataFrame(results)
-                st.success(f"अटी पूर्ण करणारे {len(df_res)} स्टॉक्स सापडले.")
-                st.dataframe(df_res, use_container_width=True)
+                cols_order = [
+                    "Stock", "Close", "Prev_High", "Support_EMA", "Yest_Pattern",
+                    "RSI_Yest_to_Now", "Vol_Spike_x", "Turnover_Cr", "News Sentiment", "Chart"
+                ]
+                df_res = df_res[[c for c in cols_order if c in df_res.columns]]
+                st.success(f"सर्व ५ अटी पूर्ण करणारे {len(df_res)} स्टॉक्स सापडले.")
+                st.dataframe(
+                    df_res,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
             else:
                 st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
+
+# ==============================================================================
+# TAB 4 (LAST): NEWS TAB (MONDAY TO SUNDAY STOCK MARKET UPDATES - ENGLISH ONLY)
+# ==============================================================================
+with tab_news:
+    st.subheader("📰 Monday to Sunday Stock Market News Updates (English)")
+    st.markdown("या टॅबमध्ये **सोमवार ते रविवार (संपूर्ण ७ दिवसांच्या)** स्टॉक मार्केट आणि F&O स्टॉक्सच्या ताज्या बातम्या English मध्ये तपासल्या जातात.")
+
+    col_n1, col_n2 = st.columns([2, 1])
+    with col_n1:
+        news_limit = st.slider("किती F&O स्टॉक्सच्या सोमवार ते रविवार बातम्या तपासायच्या?", 20, len(stock_list), min(60, len(stock_list)), 10)
+    with col_n2:
+        sentiment_choice = st.selectbox("Sentiment Filter", ["All (Bullish, Bearish & Neutral)", "Bullish Only", "Bearish Only"])
+
+    if st.button("📰 सोमवार ते रविवार स्टॉक मार्केट न्यूज स्कॅन करा", type="primary"):
+        all_news_hits = []
+        progress_n = st.progress(0)
+        status_n = st.empty()
+
+        # First fetch broader Indian Stock Market headlines (Mon-Sun)
+        market_news = fetch_stock_news("Indian Stock Market Nifty Sensex", days_window=7)
+        if market_news:
+            st.markdown("### 🌐 Broad Market Updates (Mon–Sun)")
+            for mn in market_news[:6]:
+                st.markdown(
+                    f"- **{mn['sentiment']}** ({mn['published']} | *{mn['source']}*): **{mn['title']}** — [Read Full Article]({mn['eng_link']})"
+                )
+            st.divider()
+
+        target_stocks = stock_list[:news_limit]
+        for idx, (_, short_name, sector) in enumerate(target_stocks):
+            status_n.text(f"Fetching Mon–Sun news: {short_name} ({idx + 1}/{len(target_stocks)})")
+            news_items = fetch_stock_news(short_name, days_window=7)
+            if news_items:
+                bull_cnt = sum(1 for n in news_items if "Bullish" in n["sentiment"])
+                bear_cnt = sum(1 for n in news_items if "Bearish" in n["sentiment"])
+
+                if bull_cnt > bear_cnt:
+                    outlook = "🟢 Bullish"
+                elif bear_cnt > bull_cnt:
+                    outlook = "🔴 Bearish"
+                else:
+                    outlook = "⚪ Neutral / Mixed"
+
+                if sentiment_choice == "Bullish Only" and not outlook.startswith("🟢"):
+                    progress_n.progress((idx + 1) / len(target_stocks))
+                    continue
+                if sentiment_choice == "Bearish Only" and not outlook.startswith("🔴"):
+                    progress_n.progress((idx + 1) / len(target_stocks))
+                    continue
+
+                all_news_hits.append({
+                    "Sentiment": outlook,
+                    "Stock": short_name,
+                    "Sector": sector,
+                    "Source": news_items[0]["source"],
+                    "Published_IST": news_items[0]["published"],
+                    "Top_Headline": news_items[0]["title"],
+                    "Read_Article": news_items[0]["eng_link"],
+                    "All_News": news_items
+                })
+            progress_n.progress((idx + 1) / len(target_stocks))
+
+        status_n.text("सोमवार ते रविवार बातम्यांचे स्कॅनिंग पूर्ण झाले.")
+        if all_news_hits:
+            st.success(f"📌 सोमवार ते रविवारच्या बातम्या असलेले {len(all_news_hits)} स्टॉक्स सापडले!")
+            summary_df = pd.DataFrame(all_news_hits)[[
+                "Sentiment", "Stock", "Sector", "Source", "Published_IST",
+                "Top_Headline", "Read_Article"
+            ]]
+            st.dataframe(
+                summary_df,
+                column_config={
+                    "Read_Article": st.column_config.LinkColumn("Article Link", display_text="Read Full (EN)")
+                },
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.subheader("सविस्तर बातम्या (English)")
+            for item in all_news_hits:
+                with st.expander(f"{item['Sentiment']} | {item['Stock']} ({item['Sector']})", expanded=False):
+                    for n in item["All_News"]:
+                        st.markdown(
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  
+"
+                            f"  👉 [Read Full Article (English)]({n['eng_link']})"
+                        )
+        else:
+            st.info("निवडलेल्या निकषांनुसार सोमवार ते रविवारच्या कालावधीतील बातम्या आढळल्या नाहीत.")
