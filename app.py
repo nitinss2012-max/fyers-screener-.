@@ -16,6 +16,7 @@ st.subheader("📊 Bharat Market")
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
+OI_HISTORY_FILE = "oi_15m_history.json"
 DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
 BULLISH_WORDS = [
@@ -71,17 +72,30 @@ def save_store(client_id, secret_key, redirect_uri, access_token, token_date, te
         }, f)
 
 
+def load_oi_history():
+    today_s = datetime.now(IST).strftime("%Y-%m-%d")
+    if os.path.exists(OI_HISTORY_FILE):
+        try:
+            with open(OI_HISTORY_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+                if saved.get("date") == today_s:
+                    return saved
+        except Exception:
+            pass
+    return {"date": today_s, "last_slot": "", "snapshots": {}}
+
+
+def save_oi_history(history_data):
+    with open(OI_HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history_data, f)
+
+
 def send_telegram_alert(message_text, bot_token="", chat_id=""):
-    """
-    Telegram वर अलर्ट पाठवण्यासाठी फंक्शन.
-    HTML/Markdown त्रुटी टाळण्यासाठी सुरक्षित पद्धतीने मेसेज पाठवते.
-    """
     if not bot_token or not chat_id:
         st.warning("⚠️ Telegram Bot Token किंवा Chat ID सेट केलेला नाही. वर Settings मध्ये सेव्ह करा.")
         return False
     try:
         url = f"https://api.telegram.org/bot{bot_token.strip()}/sendMessage"
-        # Telegram message limit is 4096 chars
         chunks = [message_text[i:i + 3900] for i in range(0, len(message_text), 3900)]
         all_ok = True
         for chunk in chunks:
@@ -190,9 +204,6 @@ def fetch_stock_news(symbol_name, weekend_only=False):
 
 @st.cache_data(ttl=900)
 def fetch_general_market_news(category="National"):
-    """
-    डेली नॅशनल आणि इंटरनॅशनल मार्केट/बिझनेस/पॉलिसी बातम्या आणण्यासाठी.
-    """
     queries_map = {
         "National (India Market & Economy)": "India stock market Nifty Sensex RBI economy news",
         "International (Global Market, US Fed, Geopolitics)": "US stock market Fed global economy crude oil geopolitics news",
@@ -321,10 +332,53 @@ def fetch_fyers_history_df(fyers, symbol, resolution="D", days_back=240):
     return get_candles(fyers, symbol, resolution, days_back)
 
 
-def analyze_index_oi(fyers, index_name, fyers_symbol, strike_count=10):
+def is_after_945_ist(now_dt=None):
     """
-    Nifty, BankNifty, Sensex यांच्या Option Chain मधील Change in Open Interest (oich) चे विश्लेषण करून
-    इंट्राडे Bullish / Bearish अंदाज काढतो.
+    सकाळी 9:45 IST नंतरच Change in OI (CIO) तपासण्याची परवानगी देतो.
+    """
+    if now_dt is None:
+        now_dt = datetime.now(IST)
+    market_cio_start = now_dt.replace(hour=9, minute=45, second=0, microsecond=0)
+    return now_dt >= market_cio_start
+
+
+def compute_cio_bull_bear_pct(ce_cio, pe_cio):
+    """
+    फक्त Change in Open Interest (CIO) वरून किती % Bullish किंवा Bearish आहे हे मोजते.
+    तत्त्व:
+    - Put Writing (+PE CIO) आणि Call Unwinding (-CE CIO) -> Bullish ताकद
+    - Call Writing (+CE CIO) आणि Put Unwinding (-PE CIO) -> Bearish ताकद
+    """
+    bull_force = max(pe_cio, 0) + max(-ce_cio, 0)
+    bear_force = max(ce_cio, 0) + max(-pe_cio, 0)
+    total_force = bull_force + bear_force
+
+    if total_force <= 0:
+        return 50.0, 50.0, "🟡 Neutral (0% CIO बदल)"
+
+    bull_pct = round((bull_force / total_force) * 100, 1)
+    bear_pct = round((bear_force / total_force) * 100, 1)
+
+    if bull_pct > bear_pct:
+        if bull_pct >= 70:
+            label = f"🟢 Strong Bullish ({bull_pct}%)"
+        else:
+            label = f"🟢 Bullish ({bull_pct}%)"
+    elif bear_pct > bull_pct:
+        if bear_pct >= 70:
+            label = f"🔴 Strong Bearish ({bear_pct}%)"
+        else:
+            label = f"🔴 Bearish ({bear_pct}%)"
+    else:
+        label = "🟡 Sideways (50% / 50%)"
+
+    return bull_pct, bear_pct, label
+
+
+def analyze_index_cio(fyers, index_name, fyers_symbol, prev_snap=None, strike_count=10):
+    """
+    Nifty, BankNifty, Sensex साठी फक्त Change in Open Interest (oich / CIO) ट्रॅक करते,
+    मागील 15 मिनिटांच्या snapshot सोबत तुलना (15m CIO Delta) करते आणि Bullish / Bearish % काढते.
     """
     try:
         res = fyers.optionchain(data={"symbol": fyers_symbol, "strikecount": strike_count, "timestamp": ""})
@@ -337,17 +391,14 @@ def analyze_index_oi(fyers, index_name, fyers_symbol, strike_count=10):
             return {"Index": index_name, "Error": "Option Chain डेटा रिकामा आहे."}
 
         spot_price = 0.0
-        total_ce_oi = 0
-        total_pe_oi = 0
-        total_ce_oich = 0
-        total_pe_oich = 0
+        total_ce_cio = 0
+        total_pe_cio = 0
         strike_rows = []
 
         for item in options_chain:
             opt_type = item.get("option_type", "")
             strike = item.get("strike_price", 0)
             ltp = float(item.get("ltp", 0) or 0)
-            oi = int(item.get("oi", 0) or 0)
             oich = int(item.get("oich", 0) or 0)
 
             if opt_type == "" and strike == -1:
@@ -355,48 +406,50 @@ def analyze_index_oi(fyers, index_name, fyers_symbol, strike_count=10):
                 continue
 
             if opt_type == "CE":
-                total_ce_oi += oi
-                total_ce_oich += oich
+                total_ce_cio += oich
             elif opt_type == "PE":
-                total_pe_oi += oi
-                total_pe_oich += oich
+                total_pe_cio += oich
 
             if strike and strike > 0:
                 strike_rows.append({
                     "Strike": strike,
                     "Type": opt_type,
                     "LTP": round(ltp, 2),
-                    "OI": oi,
                     "Chg_in_OI": oich
                 })
 
         if spot_price == 0.0 and "indiavixData" in oc_data:
             spot_price = float(oc_data.get("indiavixData", {}).get("ltp", 0) or 0)
 
-        net_pe_minus_ce_oich = total_pe_oich - total_ce_oich
-        oi_pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 0.0
+        net_cio_diff = total_pe_cio - total_ce_cio
+        bull_pct, bear_pct, signal = compute_cio_bull_bear_pct(total_ce_cio, total_pe_cio)
 
-        if total_pe_oich > total_ce_oich and net_pe_minus_ce_oich > 0:
-            if total_ce_oich < 0:
-                signal = "🟢 Strong Bullish (Put Writing + Call Unwinding)"
-            else:
-                signal = "🟢 Bullish (Put Writing जास्त)"
-        elif total_ce_oich > total_pe_oich and net_pe_minus_ce_oich < 0:
-            if total_pe_oich < 0:
-                signal = "🔴 Strong Bearish (Call Writing + Put Unwinding)"
-            else:
-                signal = "🔴 Bearish (Call Writing जास्त)"
+        # 15 मिनिटांपूर्वीच्या snapshot शी तुलना (15m CIO Change)
+        if prev_snap:
+            prev_ce_cio = int(prev_snap.get("ce_cio", 0))
+            prev_pe_cio = int(prev_snap.get("pe_cio", 0))
+            prev_bull_pct = float(prev_snap.get("bull_pct", 50.0))
+            prev_time = prev_snap.get("time", "-")
+
+            delta_ce_15m = total_ce_cio - prev_ce_cio
+            delta_pe_15m = total_pe_cio - prev_pe_cio
+            _, _, delta_15m_sig = compute_cio_bull_bear_pct(delta_ce_15m, delta_pe_15m)
+            bull_pct_shift = round(bull_pct - prev_bull_pct, 1)
         else:
-            signal = "🟡 Sideways / Rangebound"
+            prev_time = "पहिली नोंद"
+            delta_ce_15m = 0
+            delta_pe_15m = 0
+            delta_15m_sig = "पहिला बेसलाईन डेटा"
+            bull_pct_shift = 0.0
 
         df_strikes = pd.DataFrame(strike_rows)
         pivoted_df = pd.DataFrame()
         if not df_strikes.empty:
-            ce_df = df_strikes[df_strikes["Type"] == "CE"][["Strike", "LTP", "OI", "Chg_in_OI"]].rename(
-                columns={"LTP": "CE_LTP", "OI": "CE_OI", "Chg_in_OI": "CE_Chg_OI"}
+            ce_df = df_strikes[df_strikes["Type"] == "CE"][["Strike", "LTP", "Chg_in_OI"]].rename(
+                columns={"LTP": "CE_LTP", "Chg_in_OI": "CE_Chg_in_OI"}
             )
-            pe_df = df_strikes[df_strikes["Type"] == "PE"][["Strike", "LTP", "OI", "Chg_in_OI"]].rename(
-                columns={"LTP": "PE_LTP", "OI": "PE_OI", "Chg_in_OI": "PE_Chg_OI"}
+            pe_df = df_strikes[df_strikes["Type"] == "PE"][["Strike", "LTP", "Chg_in_OI"]].rename(
+                columns={"LTP": "PE_LTP", "Chg_in_OI": "PE_Chg_in_OI"}
             )
             pivoted_df = pd.merge(ce_df, pe_df, on="Strike", how="outer").sort_values("Strike").reset_index(drop=True)
 
@@ -404,12 +457,16 @@ def analyze_index_oi(fyers, index_name, fyers_symbol, strike_count=10):
             "Index": index_name,
             "Spot": round(spot_price, 2),
             "Signal": signal,
-            "CE_Chg_OI": total_ce_oich,
-            "PE_Chg_OI": total_pe_oich,
-            "Net_OI_Diff (PE-CE)": net_pe_minus_ce_oich,
-            "Total_CE_OI": total_ce_oi,
-            "Total_PE_OI": total_pe_oi,
-            "PCR": oi_pcr,
+            "Bullish_Pct": bull_pct,
+            "Bearish_Pct": bear_pct,
+            "CE_Chg_OI": total_ce_cio,
+            "PE_Chg_OI": total_pe_cio,
+            "Net_CIO_Diff (PE-CE)": net_cio_diff,
+            "Prev_Check_Time": prev_time,
+            "15m_CE_CIO_Change": delta_ce_15m,
+            "15m_PE_CIO_Change": delta_pe_15m,
+            "15m_Trend": delta_15m_sig,
+            "Bull_Pct_Shift": bull_pct_shift,
             "Strike_Table": pivoted_df,
             "Error": None
         }
@@ -418,9 +475,6 @@ def analyze_index_oi(fyers, index_name, fyers_symbol, strike_count=10):
 
 
 def get_prev_and_today_ohlcv(df):
-    """
-    कालच्या पूर्ण बंद कॅन्डलचे Open, High, Low, Close, Volume आणि आजच्या कॅन्डलचे Volume व गुणोत्तर काढतो.
-    """
     if df is None or len(df) < 2:
         return {}
     prev_c = df.iloc[-2]
@@ -707,102 +761,167 @@ with st.expander("🔑 Fyers Daily Auto-Login & Telegram Alert Settings", expand
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-# टॅब क्रम: 1) Index OI, 2) 1D Candlestick + 5m, 3) Nifty 500 Screener, 4) News (सगळ्यात शेवटी)
+# टॅब क्रम: 1) Index CIO (9:45 नंतर दर 15 मिनिटांनी), 2) 1D Candlestick + 5m, 3) Nifty 500 Screener, 4) News (सगळ्यात शेवटी)
 tab_oi, tab_candle, tab_n500, tab_news = st.tabs([
-    "📊 1. Index OI Intraday (Nifty/BNF/Sensex)",
+    "📊 1. Index CIO 15m Tracker (Nifty/BNF/Sensex)",
     "🕯️ 2. 1D Candlestick + 5m Confirmation",
     "🎯 3. Nifty 500 Exact Screener",
     "📰 4. Daily National, International & Weekend News",
 ])
 
 # ==========================================
-# TAB 1: NIFTY, BANKNIFTY, SENSEX CHANGE IN OI
+# TAB 1: NIFTY, BANKNIFTY, SENSEX CHANGE IN OI (CIO) - 9:45 AM नंतर दर 15 मिनिटांनी
 # ==========================================
+def run_index_cio_cycle(strike_range, tg_bot_token, tg_chat_id, auto_tg_send, is_auto_mode=False):
+    now_ist = datetime.now(IST)
+    current_time_str = now_ist.strftime("%I:%M:%S %p IST")
+
+    # 9:45 AM च्या आधी CIO तपासू नये
+    if not is_after_945_ist(now_ist):
+        st.warning(
+            f"⏳ सध्याची वेळ **{current_time_str}** आहे. "
+            "सकाळी **9:45 AM IST** नंतरच अचूक Change in Open Interest (CIO) डेटा मिळतो, त्यामुळे 9:45 नंतर तपासणी सुरू होईल."
+        )
+        return
+
+    current_store = load_store()
+    active_token = current_store.get("access_token", "").strip()
+    active_cid = current_store.get("client_id", "").strip()
+
+    if not active_token or not active_cid:
+        st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
+        return
+
+    fyers_oi = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+    indices_to_check = [
+        ("NIFTY 50", "NSE:NIFTY50-INDEX"),
+        ("BANKNIFTY", "NSE:NIFTYBANK-INDEX"),
+        ("SENSEX", "BSE:SENSEX-INDEX"),
+    ]
+
+    oi_hist = load_oi_history()
+    prev_snapshots = oi_hist.get("snapshots", {})
+    new_snapshots = {}
+
+    summary_rows = []
+    detailed_results = []
+
+    with st.spinner("Nifty, BankNifty आणि Sensex चा Change in Open Interest (CIO) डेटा तपासत आहे..."):
+        for idx_name, idx_sym in indices_to_check:
+            prev_snap = prev_snapshots.get(idx_name)
+            res_oi = analyze_index_cio(fyers_oi, idx_name, idx_sym, prev_snap=prev_snap, strike_count=strike_range)
+            detailed_results.append(res_oi)
+            if not res_oi.get("Error"):
+                new_snapshots[idx_name] = {
+                    "time": now_ist.strftime("%H:%M"),
+                    "ce_cio": res_oi["CE_Chg_OI"],
+                    "pe_cio": res_oi["PE_Chg_OI"],
+                    "bull_pct": res_oi["Bullish_Pct"],
+                    "bear_pct": res_oi["Bearish_Pct"],
+                }
+                shift_str = f"{res_oi['Bull_Pct_Shift']:+.1f}%" if prev_snap else "बेसलाईन"
+                summary_rows.append({
+                    "Index": res_oi["Index"],
+                    "Spot": res_oi["Spot"],
+                    "CIO_Direction": res_oi["Signal"],
+                    "Bullish_%": f"{res_oi['Bullish_Pct']}%",
+                    "Bearish_%": f"{res_oi['Bearish_Pct']}%",
+                    "Call_CIO (CE)": f"{res_oi['CE_Chg_OI']:,}",
+                    "Put_CIO (PE)": f"{res_oi['PE_Chg_OI']:,}",
+                    "15m_CE_Delta": f"{res_oi['15m_CE_CIO_Change']:+,}",
+                    "15m_PE_Delta": f"{res_oi['15m_PE_CIO_Change']:+,}",
+                    "15m_Trend": res_oi["15m_Trend"],
+                    "Bull_%_Change": shift_str,
+                })
+            time.sleep(0.25)
+
+    if new_snapshots:
+        oi_hist["last_slot"] = now_ist.strftime("%H:%M")
+        oi_hist["snapshots"] = new_snapshots
+        save_oi_history(oi_hist)
+
+    if summary_rows:
+        st.caption(f"🕒 शेवटचे अपडेट: **{current_time_str}** (फक्त Change in Open Interest विश्लेषण)")
+        st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
+
+        if auto_tg_send:
+            mode_tag = "⏱️ AUTO 15m" if is_auto_mode else "🔄 MANUAL"
+            tg_lines = [f"📊 INDEX CHANGE IN OI ({mode_tag} | {now_ist.strftime('%d-%b %I:%M %p')} IST)\n"]
+            for r in summary_rows:
+                tg_lines.append(
+                    f"• {r['Index']} (Spot: {r['Spot']})\n"
+                    f"  स्थिती: {r['CIO_Direction']} (Bull: {r['Bullish_%']} | Bear: {r['Bearish_%']})\n"
+                    f"  एकूण CIO -> CE: {r['Call_CIO (CE)']} | PE: {r['Put_CIO (PE)']}\n"
+                    f"  मागील 15m बदल -> CE: {r['15m_CE_Delta']} | PE: {r['15m_PE_Delta']} ({r['15m_Trend']})\n"
+                )
+            if send_telegram_alert("\n".join(tg_lines), tg_bot_token, tg_chat_id):
+                st.toast("📲 Index CIO 15m अलर्ट Telegram वर पाठवला!")
+
+    cols_idx = st.columns(3)
+    for col_box, item in zip(cols_idx, detailed_results):
+        with col_box:
+            st.markdown(f"### {item['Index']}")
+            if item.get("Error"):
+                st.error(item["Error"])
+            else:
+                st.metric(label="Spot LTP", value=item["Spot"])
+                if item["Bullish_Pct"] > item["Bearish_Pct"]:
+                    st.success(f"{item['Signal']}  \n🟢 Bullish: **{item['Bullish_Pct']}%** | 🔴 Bearish: **{item['Bearish_Pct']}%**")
+                elif item["Bearish_Pct"] > item["Bullish_Pct"]:
+                    st.error(f"{item['Signal']}  \n🔴 Bearish: **{item['Bearish_Pct']}%** | 🟢 Bullish: **{item['Bullish_Pct']}%**")
+                else:
+                    st.warning(f"{item['Signal']}  \nBullish: **50%** | Bearish: **50%**")
+
+                st.progress(min(max(int(item["Bullish_Pct"]), 0), 100), text=f"Bullish ताकद: {item['Bullish_Pct']}% vs Bearish: {item['Bearish_Pct']}%")
+                st.write(f"**Call Change in OI (CE CIO):** `{item['CE_Chg_OI']:,}`")
+                st.write(f"**Put Change in OI (PE CIO):** `{item['PE_Chg_OI']:,}`")
+                st.write(f"**मागील तपासणी ({item['Prev_Check_Time']}):**")
+                st.write(f"↳ 15m CE CIO बदल: `{item['15m_CE_CIO_Change']:+,}` | 15m PE CIO बदल: `{item['15m_PE_CIO_Change']:+,}`")
+                st.write(f"↳ 15m दिशा: **{item['15m_Trend']}**")
+
+    st.divider()
+    st.subheader("📋 Strike-wise Change in OI (CIO) तपशील")
+    for item in detailed_results:
+        if not item.get("Error") and not item["Strike_Table"].empty:
+            with st.expander(f"{item['Index']} — Strike-wise CE/PE Change in OI पहा", expanded=False):
+                st.dataframe(item["Strike_Table"], use_container_width=True, hide_index=True)
+
+
 with tab_oi:
-    st.subheader("📊 Nifty, BankNifty आणि Sensex — Change in Open Interest (OI) Intraday दिशा")
+    st.subheader("📊 Nifty, BankNifty आणि Sensex — Change in Open Interest (CIO) 15-Min Auto Tracker")
     st.markdown(
-        "**संकल्पना:** Option Chain मध्ये **Put Change in OI (PE Writing)** जास्त असल्यास सपोर्ट मजबूत होऊन मार्केट **🟢 Bullish** राहण्याची शक्यता असते, "
-        "तर **Call Change in OI (CE Writing)** जास्त असल्यास रेझिस्टन्स मजबूत होऊन मार्केट **🔴 Bearish** राहण्याची शक्यता असते."
+        "**नियम व संकल्पना:** हा टॅब **फक्त Change in Open Interest (CIO)** मोजतो आणि किती **% Bullish** किंवा **% Bearish** ताकद आहे हे दाखवतो. "
+        "सकाळी **9:45 AM IST** नंतरच अचूक CIO मिळत असल्याने 9:45 पासून दर १५ मिनिटांनी ऑटो-ट्रॅकिंग आणि Telegram अलर्ट कार्यरत राहतो."
     )
 
-    strike_range = st.slider("ATM च्या वर-खाली किती Strikes तपासायचे?", min_value=5, max_value=20, value=10, step=1)
+    c_oi1, c_oi2, c_oi3 = st.columns(3)
+    with c_oi1:
+        strike_range = st.slider("ATM च्या वर-खाली Strikes", min_value=5, max_value=20, value=10, step=1)
+    with c_oi2:
+        auto_15m_monitor = st.toggle("⏱️ दर 15 मिनिटांनी Auto-Scan & Telegram Alert चालू ठेवा (9:45 AM नंतर)", value=False)
+    with c_oi3:
+        if st.button("🗑️ आजचा 15m तुलना डेटा रीसेट करा"):
+            if os.path.exists(OI_HISTORY_FILE):
+                os.remove(OI_HISTORY_FILE)
+            st.success("आजचा मागील तुलना डेटा रीसेट झाला!")
+            st.rerun()
 
-    if st.button("🔄 Index Change in OI तपासा (Nifty / BankNifty / Sensex)", type="primary"):
-        current_store = load_store()
-        active_token = current_store.get("access_token", "").strip()
-        active_cid = current_store.get("client_id", "").strip()
+    if auto_15m_monitor:
+        st.info("🟢 **Live 15-Minute Auto Monitor चालू आहे!** हा पेज उघडा ठेवल्यास दर १५ मिनिटांनी (900 सेकंदांनी) आपोआप CIO तपासला जाईल आणि Telegram वर अलर्ट येईल.")
 
-        if not active_token or not active_cid:
-            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
-        else:
-            fyers_oi = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
-            indices_to_check = [
-                ("NIFTY 50", "NSE:NIFTY50-INDEX"),
-                ("BANKNIFTY", "NSE:NIFTYBANK-INDEX"),
-                ("SENSEX", "BSE:SENSEX-INDEX"),
-            ]
+        @st.fragment(run_every=900)
+        def auto_cio_fragment():
+            now_check = datetime.now(IST)
+            market_end = now_check.replace(hour=15, minute=35, second=0, microsecond=0)
+            if now_check > market_end:
+                st.warning("🕒 आजचा मार्केट वेळ (3:35 PM IST) संपला आहे. उद्या सकाळी 9:45 AM नंतर पुन्हा तपासा.")
+                return
+            run_index_cio_cycle(strike_range, tg_bot_token, tg_chat_id, auto_tg_send, is_auto_mode=True)
 
-            summary_rows = []
-            detailed_results = []
-
-            with st.spinner("Nifty, BankNifty आणि Sensex चा Option Chain डेटा तपासत आहे..."):
-                for idx_name, idx_sym in indices_to_check:
-                    res_oi = analyze_index_oi(fyers_oi, idx_name, idx_sym, strike_count=strike_range)
-                    detailed_results.append(res_oi)
-                    if not res_oi.get("Error"):
-                        summary_rows.append({
-                            "Index": res_oi["Index"],
-                            "Spot": res_oi["Spot"],
-                            "Intraday_Outlook": res_oi["Signal"],
-                            "Call_Chg_OI (CE)": f"{res_oi['CE_Chg_OI']:,}",
-                            "Put_Chg_OI (PE)": f"{res_oi['PE_Chg_OI']:,}",
-                            "Net_Diff (PE - CE)": f"{res_oi['Net_OI_Diff (PE-CE)']:,}",
-                            "OI_PCR": res_oi["PCR"],
-                        })
-                    time.sleep(0.25)
-
-            if summary_rows:
-                st.dataframe(pd.DataFrame(summary_rows), use_container_width=True, hide_index=True)
-
-                if auto_tg_send:
-                    now_str = datetime.now(IST).strftime("%d-%b %I:%M %p")
-                    tg_lines = [f"📊 INDEX CHANGE IN OI ALERT ({now_str} IST)\n"]
-                    for r in summary_rows:
-                        tg_lines.append(
-                            f"• {r['Index']} (Spot: {r['Spot']})\n"
-                            f"  दिशा: {r['Intraday_Outlook']}\n"
-                            f"  CE Chg OI: {r['Call_Chg_OI (CE)']} | PE Chg OI: {r['Put_Chg_OI (PE)']}\n"
-                            f"  Net (PE-CE): {r['Net_Diff (PE - CE)']} | PCR: {r['OI_PCR']}\n"
-                        )
-                    if send_telegram_alert("\n".join(tg_lines), tg_bot_token, tg_chat_id):
-                        st.toast("📲 Index OI अलर्ट Telegram वर पाठवला!")
-
-            cols_idx = st.columns(3)
-            for col_box, item in zip(cols_idx, detailed_results):
-                with col_box:
-                    st.markdown(f"### {item['Index']}")
-                    if item.get("Error"):
-                        st.error(item["Error"])
-                    else:
-                        st.metric(label="Spot LTP", value=item["Spot"])
-                        if "Bullish" in item["Signal"]:
-                            st.success(item["Signal"])
-                        elif "Bearish" in item["Signal"]:
-                            st.error(item["Signal"])
-                        else:
-                            st.warning(item["Signal"])
-
-                        st.write(f"**Call Chg in OI:** `{item['CE_Chg_OI']:,}`")
-                        st.write(f"**Put Chg in OI:** `{item['PE_Chg_OI']:,}`")
-                        st.write(f"**Net Diff (PE - CE):** `{item['Net_OI_Diff (PE-CE)']:,}`")
-                        st.write(f"**Total OI PCR:** `{item['PCR']}`")
-
-            st.divider()
-            st.subheader("📋 Strike-wise Change in OI तपशील")
-            for item in detailed_results:
-                if not item.get("Error") and not item["Strike_Table"].empty:
-                    with st.expander(f"{item['Index']} — Strike-wise CE/PE Change in OI पहा", expanded=False):
-                        st.dataframe(item["Strike_Table"], use_container_width=True, hide_index=True)
+        auto_cio_fragment()
+    else:
+        if st.button("🔄 आत्ताच Index Change in OI (CIO) तपासा", type="primary"):
+            run_index_cio_cycle(strike_range, tg_bot_token, tg_chat_id, auto_tg_send, is_auto_mode=False)
 
 # ==========================================
 # TAB 2: 1D CANDLESTICK + 5m (PREV OHLCV + TODAY VOL)
