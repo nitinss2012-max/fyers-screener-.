@@ -1,19 +1,16 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from datetime import datetime, time
+from datetime import datetime, timedelta, time
 import pytz
 
 # ==============================================================================
 # BHARAT MARKET - MAIN STREAMLIT APPLICATION (app.py)
 # ==============================================================================
-# हे मॉड्यूल तुमच्या जुन्या app.py ला थेट replace करण्यासाठी तयार केले आहे.
-# यामध्ये:
-# 1. CSV फाईल्समधून (F&O / Nifty 500, Daily 1D, Intraday 5m/15m, आणि Saved EOD CSV)
-#    डेटा सुरक्षितपणे लोड करण्याची सोय आहे.
-# 2. तुमचा आधीचा EOD टेक्निकल अ‍ॅनालिसिस (2026-12-14 च्या CSV मध्ये वापरलेले कॉलम्स व चार्ट लिंकसह)
-#    आणि सुधारित कमी/व्यावहारिक थ्रेशोल्ड्स आहेत.
-# 3. `pro_intraday_screener.py` मधील `render_pro_intraday_screener_tab()` थेट जोडलेला आहे.
+# 1. Streamlit Secrets मध्ये जे आहे तेच थेट fetch केले जाते (नवीन auth/login flow नाही).
+# 2. session_state / @st.cache_resource वापरून Fyers client व token एकदाच तयार
+#    केले जातात आणि पुन्हा पुन्हा generate केले जात नाहीत.
+# 3. `nifty500_stocks.csv` आणि `fno_stocks.csv` सपोर्ट केले आहेत.
 # ==============================================================================
 
 st.set_page_config(
@@ -42,6 +39,12 @@ except ImportError:
         rs = avg_gain / avg_loss.replace(0, np.nan)
         return 100 - (100 / (1 + rs))
 
+try:
+    from fyers_apiv3 import fyersModel
+    FYERS_SDK_AVAILABLE = True
+except ImportError:
+    FYERS_SDK_AVAILABLE = False
+
 
 def now_ist() -> datetime:
     return datetime.now(IST)
@@ -54,28 +57,147 @@ def is_market_open() -> bool:
     return time(9, 15) <= current.time() <= time(15, 30)
 
 
+def _read_secrets_credentials() -> tuple[str | None, str | None]:
+    """
+    Streamlit Secrets मध्ये जे आहे तेच थेट fetch करते.
+    """
+    client_id = None
+    access_token = None
+
+    try:
+        if "fyers" in st.secrets:
+            sec = st.secrets["fyers"]
+            client_id = sec.get("client_id") or sec.get("app_id")
+            access_token = sec.get("access_token") or sec.get("token")
+        if not client_id:
+            client_id = (
+                st.secrets.get("FYERS_CLIENT_ID")
+                or st.secrets.get("FYERS_APP_ID")
+                or st.secrets.get("client_id")
+                or st.secrets.get("app_id")
+            )
+        if not access_token:
+            access_token = (
+                st.secrets.get("FYERS_ACCESS_TOKEN")
+                or st.secrets.get("FYERS_TOKEN")
+                or st.secrets.get("access_token")
+                or st.secrets.get("token")
+            )
+    except Exception:
+        return None, None
+
+    c_str = str(client_id).strip() if client_id else None
+    t_str = str(access_token).strip() if access_token else None
+    return c_str, t_str
+
+
+@st.cache_resource(show_spinner=False)
+def _build_fyers_client(client_id: str, access_token: str):
+    if not FYERS_SDK_AVAILABLE or not client_id or not access_token:
+        return None
+    try:
+        return fyersModel.FyersModel(
+            client_id=client_id,
+            token=access_token,
+            is_async=False,
+            log_path="",
+        )
+    except Exception:
+        return None
+
+
+def get_fyers_client():
+    """
+    Secrets मधील credentials वापरून Fyers client एकदाच तयार करतो व session_state मध्ये ठेवतो.
+    """
+    if "fyers_client" in st.session_state and st.session_state["fyers_client"] is not None:
+        return st.session_state["fyers_client"]
+
+    client_id, access_token = _read_secrets_credentials()
+    if not client_id or not access_token:
+        st.session_state["fyers_client"] = None
+        return None
+
+    client = _build_fyers_client(client_id, access_token)
+    st.session_state["fyers_client"] = client
+    return client
+
+
+def format_fyers_symbol(symbol: str) -> str:
+    clean = str(symbol).strip().upper()
+    if clean.startswith("NSE:") and clean.endswith("-EQ"):
+        return clean
+    clean = clean.replace("NSE:", "").replace("-EQ", "").strip()
+    return f"NSE:{clean}-EQ"
+
+
+def fetch_fyers_candles(symbol: str, resolution: str, days_back: int) -> pd.DataFrame | None:
+    """
+    एकदा तयार झालेल्या Fyers client वरून historical candles आणतो.
+    """
+    fyers = get_fyers_client()
+    if fyers is None:
+        return None
+
+    end_dt = now_ist()
+    start_dt = end_dt - timedelta(days=days_back)
+
+    payload = {
+        "symbol": format_fyers_symbol(symbol),
+        "resolution": str(resolution),
+        "date_format": "1",
+        "range_from": start_dt.strftime("%Y-%m-%d"),
+        "range_to": end_dt.strftime("%Y-%m-%d"),
+        "cont_flag": "1",
+    }
+
+    try:
+        resp = fyers.history(data=payload)
+        if not isinstance(resp, dict) or resp.get("s") != "ok":
+            return None
+        candles = resp.get("candles") or []
+        if not candles:
+            return None
+
+        df = pd.DataFrame(candles, columns=["Epoch", "Open", "High", "Low", "Close", "Volume"])
+        dt_series = pd.to_datetime(df["Epoch"], unit="s", utc=True).dt.tz_convert(IST).dt.tz_localize(None)
+        if str(resolution).upper() == "D":
+            df["Date"] = dt_series.dt.normalize()
+        else:
+            df["Datetime"] = dt_series
+        for col in ["Open", "High", "Low", "Close", "Volume"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        return df.dropna().reset_index(drop=True)
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=300)
 def load_stock_universe(universe_choice: str) -> list[dict]:
     """
-    fno_stocks.csv किंवा nifty500.csv मधून स्टॉक युनिव्हर्स वाचतो.
-    CSV सापडल्यास त्यातील symbol/stock आणि sector कॉलम्स वापरतो; नसल्यास डिफॉल्ट लिस्ट देतो.
+    fno_stocks.csv किंवा nifty500_stocks.csv मधून स्टॉक युनिव्हर्स वाचतो.
     """
     file_map = {
         "F&O Stocks (fno_stocks.csv)": ["fno_stocks.csv", "data/fno_stocks.csv"],
-        "Nifty 500 (nifty500.csv)": ["nifty500.csv", "data/nifty500.csv"],
+        "Nifty 500 (nifty500_stocks.csv)": ["nifty500_stocks.csv", "nifty500.csv", "data/nifty500_stocks.csv", "data/nifty500.csv"],
     }
     for path in file_map.get(universe_choice, []):
         try:
             df = pd.read_csv(path)
-            cols_lower = {c.lower(): c for c in df.columns}
-            sym_col = cols_lower.get("symbol") or cols_lower.get("stock") or cols_lower.get("ticker")
+            cols_lower = {c.lower().strip(): c for c in df.columns}
+            sym_col = (
+                cols_lower.get("symbol")
+                or cols_lower.get("stock")
+                or cols_lower.get("ticker")
+                or cols_lower.get("fyers_symbol")
+            )
             sec_col = cols_lower.get("sector") or cols_lower.get("industry")
             if sym_col:
                 records = []
                 for _, row in df.iterrows():
                     sym = str(row[sym_col]).strip().replace("NSE:", "").replace("-EQ", "")
                     sec = str(row[sec_col]).strip() if sec_col and pd.notna(row[sec_col]) else "General"
-                    if sym:
+                    if sym and sym.lower() != "nan":
                         records.append({"symbol": sym, "sector": sec})
                 if records:
                     return records
@@ -96,24 +218,14 @@ def load_stock_universe(universe_choice: str) -> list[dict]:
     ]
 
 
-@st.cache_data(ttl=300)
-def fetch_daily_data(symbol: str) -> pd.DataFrame | None:
-    """
-    प्रत्येक स्टॉकचा Daily (1D) डेटा CSV मधून (उदा. data/daily/{symbol}.csv किंवा daily_data.csv) लोड करतो.
-    तुमच्याकडे Fyers API फंक्शन असल्यास येथे थेट जोडता येते.
-    """
-    candidates = [
-        f"data/daily/{symbol}.csv",
-        f"daily/{symbol}.csv",
-        f"{symbol}_1D.csv",
-    ]
+def _load_local_csv(candidates: list[str], dt_target_col: str) -> pd.DataFrame | None:
     for path in candidates:
         try:
             df = pd.read_csv(path)
-            cols_lower = {c.lower(): c for c in df.columns}
+            cols_lower = {c.lower().strip(): c for c in df.columns}
             rename_map = {}
             for target, aliases in {
-                "Date": ["date", "datetime", "timestamp", "time"],
+                dt_target_col: ["datetime", "date", "timestamp", "time"],
                 "Open": ["open", "o"],
                 "High": ["high", "h"],
                 "Low": ["low", "l"],
@@ -125,65 +237,59 @@ def fetch_daily_data(symbol: str) -> pd.DataFrame | None:
                         rename_map[cols_lower[a]] = target
                         break
             df = df.rename(columns=rename_map)
-            required = {"Date", "High", "Low", "Close", "Volume"}
+            required = {dt_target_col, "High", "Low", "Close", "Volume"}
             if required.issubset(df.columns):
-                df["Date"] = pd.to_datetime(df["Date"])
+                df[dt_target_col] = pd.to_datetime(df[dt_target_col])
                 for num_col in ["Open", "High", "Low", "Close", "Volume"]:
                     if num_col in df.columns:
                         df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
-                return df.dropna(subset=["Date", "High", "Low", "Close", "Volume"]).sort_values("Date")
+                df = df.dropna(subset=[dt_target_col, "High", "Low", "Close", "Volume"]).sort_values(dt_target_col)
+                if not df.empty:
+                    return df.reset_index(drop=True)
         except Exception:
             continue
     return None
 
 
+@st.cache_data(ttl=300)
+def fetch_daily_data(symbol: str) -> pd.DataFrame | None:
+    api_df = fetch_fyers_candles(symbol=symbol, resolution="D", days_back=45)
+    if api_df is not None and not api_df.empty:
+        return api_df
+
+    return _load_local_csv(
+        [
+            f"data/daily/{symbol}.csv",
+            f"daily/{symbol}.csv",
+            f"{symbol}_1D.csv",
+        ],
+        dt_target_col="Date",
+    )
+
+
 @st.cache_data(ttl=120)
-def fetch_intraday_data(symbol: str) -> pd.DataFrame | None:
-    """
-    प्रत्येक स्टॉकचा Intraday (5m/15m) डेटा CSV मधून (उदा. data/intraday/{symbol}.csv किंवा intraday_5m.csv) लोड करतो.
-    """
-    candidates = [
-        f"data/intraday/{symbol}.csv",
-        f"intraday/{symbol}.csv",
-        f"{symbol}_5m.csv",
-    ]
-    for path in candidates:
-        try:
-            df = pd.read_csv(path)
-            cols_lower = {c.lower(): c for c in df.columns}
-            rename_map = {}
-            for target, aliases in {
-                "Datetime": ["datetime", "date", "timestamp", "time"],
-                "Open": ["open", "o"],
-                "High": ["high", "h"],
-                "Low": ["low", "l"],
-                "Close": ["close", "c", "ltp"],
-                "Volume": ["volume", "vol", "v"],
-            }.items():
-                for a in aliases:
-                    if a in cols_lower:
-                        rename_map[cols_lower[a]] = target
-                        break
-            df = df.rename(columns=rename_map)
-            required = {"Datetime", "High", "Low", "Close", "Volume"}
-            if required.issubset(df.columns):
-                df["Datetime"] = pd.to_datetime(df["Datetime"])
-                for num_col in ["Open", "High", "Low", "Close", "Volume"]:
-                    if num_col in df.columns:
-                        df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
-                df = df.dropna(subset=["Datetime", "High", "Low", "Close", "Volume"]).sort_values("Datetime")
-                if not df.empty:
-                    last_day = df["Datetime"].dt.date.max()
-                    return df[df["Datetime"].dt.date == last_day].reset_index(drop=True)
-        except Exception:
-            continue
+def fetch_intraday_data(symbol: str, resolution: str = "5") -> pd.DataFrame | None:
+    api_df = fetch_fyers_candles(symbol=symbol, resolution=resolution, days_back=5)
+    if api_df is not None and not api_df.empty:
+        last_day = api_df["Datetime"].dt.date.max()
+        return api_df[api_df["Datetime"].dt.date == last_day].reset_index(drop=True)
+
+    csv_df = _load_local_csv(
+        [
+            f"data/intraday/{symbol}.csv",
+            f"intraday/{symbol}.csv",
+            f"{symbol}_5m.csv",
+            f"{symbol}_15m.csv",
+        ],
+        dt_target_col="Datetime",
+    )
+    if csv_df is not None and not csv_df.empty:
+        last_day = csv_df["Datetime"].dt.date.max()
+        return csv_df[csv_df["Datetime"].dt.date == last_day].reset_index(drop=True)
     return None
 
 
 def run_eod_analysis(stock_universe: list[dict], min_move_pct: float, min_vol_20d: float, report_date: str) -> pd.DataFrame:
-    """
-    Daily (1D) CSV डेटा उपलब्ध असल्यास EOD Bullish/Bearish मूव्हर्स मोजतो.
-    """
     rows = []
     for item in stock_universe:
         sym = item["symbol"]
@@ -238,6 +344,8 @@ def main():
     current_dt = now_ist()
     st.title("📈 Bharat Market — Pro Intraday & EOD Screener")
 
+    fyers_ready = get_fyers_client() is not None
+
     if is_market_open():
         st.success(f"🟢 मार्केट चालू आहे ({current_dt.strftime('%I:%M:%S %p IST')}) — लाइव्ह इंट्राडे स्कॅनिंग उपलब्ध.")
     else:
@@ -245,9 +353,20 @@ def main():
 
     with st.sidebar:
         st.header("⚙️ ग्लोबल सेटिंग्ज")
+        if fyers_ready:
+            st.success("🔐 Secrets मधील टोकनने Fyers Client तयार आहे.")
+        else:
+            st.warning("⚠️ Secrets मध्ये Fyers `client_id` / `access_token` सापडले नाहीत किंवा `fyers-apiv3` उपलब्ध नाही.")
+
         universe_choice = st.selectbox(
             "स्टॉक युनिव्हर्स निवडा",
-            options=["F&O Stocks (fno_stocks.csv)", "Nifty 500 (nifty500.csv)"],
+            options=["F&O Stocks (fno_stocks.csv)", "Nifty 500 (nifty500_stocks.csv)"],
+            index=0,
+        )
+        intraday_res = st.selectbox(
+            "इंट्राडे टाइमफ्रेम (Fyers)",
+            options=["5", "15"],
+            format_func=lambda x: f"{x} मिनिटे ({x}m)",
             index=0,
         )
         index_trend = st.selectbox(
@@ -269,7 +388,7 @@ def main():
 
     tab1, tab2 = st.tabs([
         "🎯 Pro Intraday Screener (5m/15m + 1D)",
-        "📊 Daily EOD Movers (1D CSV)",
+        "📊 Daily EOD Movers (1D CSV / Fyers)",
     ])
 
     with tab1:
@@ -277,7 +396,7 @@ def main():
             render_pro_intraday_screener_tab(
                 stock_universe=stock_universe,
                 fetch_daily_fn=fetch_daily_data,
-                fetch_intraday_fn=fetch_intraday_data,
+                fetch_intraday_fn=lambda sym: fetch_intraday_data(sym, resolution=intraday_res),
                 index_trend=index_trend,
                 sector_trend_map=sector_trend_map,
             )
@@ -297,7 +416,7 @@ def main():
         if st.button("📈 EOD स्कॅन रन करा", use_container_width=True):
             eod_df = run_eod_analysis(stock_universe, min_move_pct, min_vol_20d, report_date)
             if eod_df.empty:
-                st.warning("स्थानिक 1D CSV डेटा सापडला नाही किंवा दिलेल्या निकषांत स्टॉक्स नाहीत. तुम्ही सेव्ह केलेली CSV फाईल खाली अपलोड करू शकता.")
+                st.warning("Fyers 1D डेटा किंवा स्थानिक 1D CSV सापडला नाही / दिलेल्या निकषांत स्टॉक्स नाहीत. तुम्ही सेव्ह केलेली CSV फाईल खाली अपलोड करू शकता.")
             else:
                 st.dataframe(eod_df, use_container_width=True, hide_index=True)
 
