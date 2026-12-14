@@ -36,40 +36,127 @@ BEARISH_WORDS = [
 BLOCKED_SOURCES = ["upstox", "groww", "angelone", "5paisa", "zerodha", "icicidirect", "hdfcsec"]
 
 
+def get_secret_safe(key: str, default: str = "") -> str:
+    try:
+        if key in st.secrets:
+            val = st.secrets.get(key, default)
+            return str(val).strip() if val is not None else default
+    except Exception:
+        pass
+    return default
+
+
 def load_store():
     data = {
-        "client_id": st.secrets.get("FYERS_CLIENT_ID", "") if "FYERS_CLIENT_ID" in st.secrets else "",
-        "secret_key": st.secrets.get("FYERS_SECRET_KEY", "") if "FYERS_SECRET_KEY" in st.secrets else "",
-        "redirect_uri": st.secrets.get("FYERS_REDIRECT_URI", DEFAULT_REDIRECT_URI) if "FYERS_REDIRECT_URI" in st.secrets else DEFAULT_REDIRECT_URI,
-        "access_token": "",
-        "token_date": "",
-        "telegram_bot_token": st.secrets.get("TELEGRAM_BOT_TOKEN", "") if "TELEGRAM_BOT_TOKEN" in st.secrets else "",
-        "telegram_chat_id": st.secrets.get("TELEGRAM_CHAT_ID", "") if "TELEGRAM_CHAT_ID" in st.secrets else "",
+        "client_id": get_secret_safe("FYERS_CLIENT_ID", ""),
+        "secret_key": get_secret_safe("FYERS_SECRET_KEY", ""),
+        "redirect_uri": get_secret_safe("FYERS_REDIRECT_URI", DEFAULT_REDIRECT_URI) or DEFAULT_REDIRECT_URI,
+        "access_token": get_secret_safe("FYERS_ACCESS_TOKEN", ""),
+        "token_date": get_secret_safe("FYERS_TOKEN_DATE", ""),
+        "token_created_at": "",
+        "telegram_bot_token": get_secret_safe("TELEGRAM_BOT_TOKEN", ""),
+        "telegram_chat_id": get_secret_safe("TELEGRAM_CHAT_ID", ""),
     }
     if os.path.exists(TOKEN_FILE):
         try:
             with open(TOKEN_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-                for k in ["client_id", "secret_key", "redirect_uri", "access_token", "token_date", "telegram_bot_token", "telegram_chat_id"]:
+                for k in [
+                    "client_id", "secret_key", "redirect_uri",
+                    "access_token", "token_date", "token_created_at",
+                    "telegram_bot_token", "telegram_chat_id"
+                ]:
                     if saved.get(k):
-                        data[k] = saved[k]
+                        data[k] = str(saved[k]).strip()
         except Exception:
             pass
     return data
 
 
-def save_store(client_id, secret_key, redirect_uri, access_token, token_date, telegram_bot_token="", telegram_chat_id=""):
+def save_store(
+    client_id,
+    secret_key,
+    redirect_uri,
+    access_token,
+    token_date,
+    telegram_bot_token="",
+    telegram_chat_id="",
+    token_created_at=None,
+):
     existing = load_store()
+    created_ts = (
+        token_created_at
+        if token_created_at is not None
+        else existing.get("token_created_at", "")
+    )
     with open(TOKEN_FILE, "w", encoding="utf-8") as f:
         json.dump({
-            "client_id": client_id.strip(),
-            "secret_key": secret_key.strip(),
-            "redirect_uri": redirect_uri.strip(),
-            "access_token": access_token.strip(),
-            "token_date": token_date,
-            "telegram_bot_token": (telegram_bot_token if telegram_bot_token is not None else existing.get("telegram_bot_token", "")).strip(),
-            "telegram_chat_id": (telegram_chat_id if telegram_chat_id is not None else existing.get("telegram_chat_id", "")).strip(),
+            "client_id": (client_id or "").strip(),
+            "secret_key": (secret_key or "").strip(),
+            "redirect_uri": (redirect_uri or DEFAULT_REDIRECT_URI).strip(),
+            "access_token": (access_token or "").strip(),
+            "token_date": (token_date or "").strip(),
+            "token_created_at": (created_ts or "").strip(),
+            "telegram_bot_token": (
+                telegram_bot_token if telegram_bot_token is not None else existing.get("telegram_bot_token", "")
+            ).strip(),
+            "telegram_chat_id": (
+                telegram_chat_id if telegram_chat_id is not None else existing.get("telegram_chat_id", "")
+            ).strip(),
         }, f)
+
+
+def is_fyers_token_active(store_data: dict) -> tuple[bool, str]:
+    """
+    Fyers चा access token दररोज सकाळी 6:30 AM IST ला expire होतो.
+    टोकन आजच्या ट्रेडिंग सायकलमधील आहे का ते तपासते.
+    """
+    token = (store_data.get("access_token") or "").strip()
+    cid = (store_data.get("client_id") or "").strip()
+    if not token or not cid:
+        return False, "Access Token किंवा Client ID सेट केलेला नाही."
+
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+    today_630 = now_ist.replace(hour=6, minute=30, second=0, microsecond=0)
+
+    created_raw = (store_data.get("token_created_at") or "").strip()
+    if created_raw:
+        try:
+            dt_created = datetime.fromisoformat(created_raw)
+            if dt_created.tzinfo is None:
+                dt_created = dt_created.replace(tzinfo=IST)
+            else:
+                dt_created = dt_created.astimezone(IST)
+
+            if now_ist >= today_630 and dt_created < today_630:
+                return False, "हा टोकन सकाळी 6:30 AM IST पूर्वीचा असल्याने expire झाला आहे. कृपया नवीन लॉगिन करा."
+            if now_ist < today_630:
+                yesterday_630 = today_630 - timedelta(days=1)
+                if dt_created < yesterday_630:
+                    return False, "मागील दिवसाचा टोकन expire झाला आहे. कृपया नवीन लॉगिन करा."
+            return True, f"सक्रिय टोकन (वेळ: {dt_created.strftime('%d-%b %I:%M %p IST')})"
+        except Exception:
+            pass
+
+    token_date = (store_data.get("token_date") or "").strip()
+    if token_date == today_str:
+        return True, f"आजचा ({today_str}) Access Token सेव्ह आहे."
+    return False, "आजचा Access Token तयार नाही."
+
+
+def get_fyers_client(client_id: str, access_token: str):
+    cid = (client_id or "").strip()
+    tok = (access_token or "").strip()
+    if not cid or not tok:
+        return None
+    log_dir = "/tmp" if os.path.isdir("/tmp") else ""
+    return fyersModel.FyersModel(
+        client_id=cid,
+        is_async=False,
+        token=tok,
+        log_path=log_dir,
+    )
 
 
 def load_oi_history():
@@ -310,6 +397,8 @@ def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
 
 
 def get_candles(fyers, symbol, resolution, days_back):
+    if fyers is None:
+        return pd.DataFrame()
     end_date = datetime.now(IST)
     start_date = end_date - timedelta(days=days_back)
     data = {
@@ -321,7 +410,7 @@ def get_candles(fyers, symbol, resolution, days_back):
         "cont_flag": "1"
     }
     res = fyers.history(data=data)
-    if res.get("s") == "ok" and "candles" in res and len(res["candles"]) > 0:
+    if isinstance(res, dict) and res.get("s") == "ok" and "candles" in res and len(res["candles"]) > 0:
         df = pd.DataFrame(res["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
         df["datetime"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
         return df
@@ -380,10 +469,21 @@ def analyze_index_cio(fyers, index_name, fyers_symbol, prev_snap=None, strike_co
     Nifty, BankNifty, Sensex साठी फक्त Change in Open Interest (oich / CIO) ट्रॅक करते,
     मागील 15 मिनिटांच्या snapshot सोबत तुलना (15m CIO Delta) करते आणि Bullish / Bearish % काढते.
     """
+    if fyers is None:
+        return {
+            "Index": index_name,
+            "Error": "API प्रतिसाद त्रुटी: Please provide valid token (Client ID किंवा Access Token रिकामे आहे).",
+        }
     try:
         res = fyers.optionchain(data={"symbol": fyers_symbol, "strikecount": strike_count, "timestamp": ""})
-        if res.get("s") != "ok" or "data" not in res:
-            return {"Index": index_name, "Error": f"API प्रतिसाद त्रुटी: {res.get('message', res)}"}
+        if not isinstance(res, dict) or res.get("s") != "ok" or "data" not in res:
+            msg = res.get("message", res) if isinstance(res, dict) else str(res)
+            if "token" in str(msg).lower() or "auth" in str(msg).lower():
+                return {
+                    "Index": index_name,
+                    "Error": f"API प्रतिसाद त्रुटी: {msg} — कृपया वर Settings मधून आजचा नवीन Access Token जनरेट करा.",
+                }
+            return {"Index": index_name, "Error": f"API प्रतिसाद त्रुटी: {msg}"}
 
         oc_data = res["data"]
         options_chain = oc_data.get("optionsChain", [])
@@ -424,7 +524,6 @@ def analyze_index_cio(fyers, index_name, fyers_symbol, prev_snap=None, strike_co
         net_cio_diff = total_pe_cio - total_ce_cio
         bull_pct, bear_pct, signal = compute_cio_bull_bear_pct(total_ce_cio, total_pe_cio)
 
-        # 15 मिनिटांपूर्वीच्या snapshot शी तुलना (15m CIO Change)
         if prev_snap:
             prev_ce_cio = int(prev_snap.get("ce_cio", 0))
             prev_pe_cio = int(prev_snap.get("pe_cio", 0))
@@ -676,12 +775,12 @@ def check_5min_confirmation(df_5m, bias, full_day=True):
 
 store = load_store()
 today_str = datetime.now(IST).strftime("%Y-%m-%d")
-is_today_valid = bool(store["access_token"]) and (store["token_date"] == today_str)
+is_today_valid, token_status_msg = is_fyers_token_active(store)
 
 if is_today_valid:
-    st.success(f"✅ आजचा ({today_str}) Access Token सक्रिय आहे!")
+    st.success(f"✅ {token_status_msg}")
 else:
-    st.warning("⚠️ आजचा Access Token तयार नाही. खालील १-क्लिक लॉगिन लिंकवरून टोकन जनरेट करा:")
+    st.warning(f"⚠️ {token_status_msg} खालील १-क्लिक लॉगिन लिंकवरून नवीन टोकन जनरेट करा:")
 
 with st.expander("🔑 Fyers Daily Auto-Login & Telegram Alert Settings", expanded=not is_today_valid):
     col_api1, col_api2 = st.columns(2)
@@ -734,24 +833,42 @@ with st.expander("🔑 Fyers Daily Auto-Login & Telegram Alert Settings", expand
 
             redirect_or_code = st.text_input("पायरी २: लॉगिननंतरची संपूर्ण Redirect URL (किंवा auth_code) येथे पेस्ट करा")
 
-            if st.button("⚡ Access Token Automatic मिळवा आणि सेव्ह करा"):
-                if not redirect_or_code.strip():
-                    st.error("कृपया लॉगिननंतरची Redirect URL किंवा auth_code पेस्ट करा.")
-                else:
-                    clean_code = extract_auth_code(redirect_or_code)
-                    session.set_token(clean_code)
-                    res = session.generate_token()
-                    new_token = res.get("access_token", "")
-                    if new_token:
-                        save_store(
-                            client_id, secret_key, redirect_uri,
-                            new_token, today_str,
-                            tg_bot_token, tg_chat_id
-                        )
-                        st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
-                        st.rerun()
+            c_gen_tok, c_verify_tok = st.columns(2)
+            with c_gen_tok:
+                if st.button("⚡ Access Token Automatic मिळवा आणि सेव्ह करा"):
+                    if not redirect_or_code.strip():
+                        st.error("कृपया लॉगिननंतरची Redirect URL किंवा auth_code पेस्ट करा.")
                     else:
-                        st.error(f"टोकन मिळाला नाही. Fyers प्रतिसाद: {res}")
+                        clean_code = extract_auth_code(redirect_or_code)
+                        session.set_token(clean_code)
+                        res = session.generate_token()
+                        new_token = (res.get("access_token", "") if isinstance(res, dict) else "").strip()
+                        if new_token:
+                            now_iso = datetime.now(IST).isoformat()
+                            save_store(
+                                client_id, secret_key, redirect_uri,
+                                new_token, today_str,
+                                tg_bot_token, tg_chat_id,
+                                token_created_at=now_iso
+                            )
+                            st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
+                            st.rerun()
+                        else:
+                            st.error(f"टोकन मिळाला नाही. Fyers प्रतिसाद: {res}")
+
+            with c_verify_tok:
+                if st.button("🩺 सद्य Token तपासा (Verify Token)"):
+                    latest_s = load_store()
+                    f_test = get_fyers_client(latest_s.get("client_id", ""), latest_s.get("access_token", ""))
+                    if f_test is None:
+                        st.error("❌ Client ID किंवा Access Token रिकामा आहे.")
+                    else:
+                        prof = f_test.get_profile()
+                        if isinstance(prof, dict) and prof.get("s") == "ok":
+                            user_name = prof.get("data", {}).get("name", "Fyers User")
+                            st.success(f"✅ Token पूर्णपणे वैध आहे! खाते: {user_name}")
+                        else:
+                            st.error(f"❌ Token अवैध किंवा expire झाले आहे: {prof}")
         except Exception as e:
             st.error(f"लॉगिन लिंक तयार करताना एरर: {e}")
     else:
@@ -761,7 +878,6 @@ with st.expander("🔑 Fyers Daily Auto-Login & Telegram Alert Settings", expand
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-# टॅब क्रम: 1) Index CIO (9:45 नंतर दर 15 मिनिटांनी), 2) 1D Candlestick + 5m, 3) Nifty 500 Screener, 4) News (सगळ्यात शेवटी)
 tab_oi, tab_candle, tab_n500, tab_news = st.tabs([
     "📊 1. Index CIO 15m Tracker (Nifty/BNF/Sensex)",
     "🕯️ 2. 1D Candlestick + 5m Confirmation",
@@ -776,7 +892,6 @@ def run_index_cio_cycle(strike_range, tg_bot_token, tg_chat_id, auto_tg_send, is
     now_ist = datetime.now(IST)
     current_time_str = now_ist.strftime("%I:%M:%S %p IST")
 
-    # 9:45 AM च्या आधी CIO तपासू नये
     if not is_after_945_ist(now_ist):
         st.warning(
             f"⏳ सध्याची वेळ **{current_time_str}** आहे. "
@@ -785,14 +900,17 @@ def run_index_cio_cycle(strike_range, tg_bot_token, tg_chat_id, auto_tg_send, is
         return
 
     current_store = load_store()
+    tok_ok, tok_msg = is_fyers_token_active(current_store)
     active_token = current_store.get("access_token", "").strip()
     active_cid = current_store.get("client_id", "").strip()
+    eff_tg_token = (tg_bot_token or current_store.get("telegram_bot_token", "")).strip()
+    eff_tg_chat = (tg_chat_id or current_store.get("telegram_chat_id", "")).strip()
 
-    if not active_token or not active_cid:
-        st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
+    if not tok_ok or not active_token or not active_cid:
+        st.warning(f"⚠️ {tok_msg} कृपया वर जाऊन Fyers लॉगिन करा आणि आजचा Access Token जनरेट करा.")
         return
 
-    fyers_oi = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+    fyers_oi = get_fyers_client(active_cid, active_token)
     indices_to_check = [
         ("NIFTY 50", "NSE:NIFTY50-INDEX"),
         ("BANKNIFTY", "NSE:NIFTYBANK-INDEX"),
@@ -854,7 +972,7 @@ def run_index_cio_cycle(strike_range, tg_bot_token, tg_chat_id, auto_tg_send, is
                     f"  एकूण CIO -> CE: {r['Call_CIO (CE)']} | PE: {r['Put_CIO (PE)']}\n"
                     f"  मागील 15m बदल -> CE: {r['15m_CE_Delta']} | PE: {r['15m_PE_Delta']} ({r['15m_Trend']})\n"
                 )
-            if send_telegram_alert("\n".join(tg_lines), tg_bot_token, tg_chat_id):
+            if send_telegram_alert("\n".join(tg_lines), eff_tg_token, eff_tg_chat):
                 st.toast("📲 Index CIO 15m अलर्ट Telegram वर पाठवला!")
 
     cols_idx = st.columns(3)
@@ -939,13 +1057,14 @@ with tab_candle:
 
     if st.button("🚀 Candlestick स्कॅन सुरू करा"):
         current_store = load_store()
+        tok_ok, tok_msg = is_fyers_token_active(current_store)
         active_token = current_store.get("access_token", "").strip()
         active_cid = current_store.get("client_id", "").strip()
 
-        if not active_token or not active_cid:
-            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
+        if not tok_ok or not active_token or not active_cid:
+            st.warning(f"⚠️ {tok_msg} कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
         else:
-            fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+            fyers = get_fyers_client(active_cid, active_token)
             matches = []
             bullish_15_to_5 = []
             bearish_15_to_5 = []
@@ -1109,17 +1228,16 @@ with tab_n500:
 
     if st.button("🔍 Scan Nifty 500", type="primary", key="n500_scan_btn"):
         current_store = load_store()
+        tok_ok, tok_msg = is_fyers_token_active(current_store)
         active_token = current_store.get("access_token", "").strip()
         active_cid = current_store.get("client_id", "").strip()
 
-        if not active_token or not active_cid:
-            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token सेट करा.")
+        if not tok_ok or not active_token or not active_cid:
+            st.warning(f"⚠️ {tok_msg} कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token सेट करा.")
         elif not n500_list:
             st.warning("`nifty500_stocks.csv` किंवा `ind_nifty500list.csv` फाइल सापडली नाही. ती GitHub रिपॉझिटरीमध्ये `app.py` सोबत ठेवा.")
         else:
-            fyers_client = fyersModel.FyersModel(
-                client_id=active_cid, is_async=False, token=active_token, log_path=""
-            )
+            fyers_client = get_fyers_client(active_cid, active_token)
             errors = []
             results = []
             progress = st.progress(0)
@@ -1145,7 +1263,7 @@ with tab_n500:
                         retest_tolerance=retest_tol_pct / 100.0,
                     )
                     if row:
-                        if exclude_bearish and str(row.get("News Sentiment", "")).startswith("Bearish"):
+                        if exclude_bearish and "Bearish" in str(row.get("News Sentiment", "")):
                             continue
                         row["Stock"] = short_name
                         results.append(row)
