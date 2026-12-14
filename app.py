@@ -353,7 +353,7 @@ def evaluate_nifty500_stock(
     support_tol=0.02,
 ):
     """
-    Implements the 5-step technical rules from the uploaded table:
+    Implements the 5-step technical rules:
     1. Support Zone: Yesterday's Low within 2% of 200 EMA (or 50 EMA) & Close above support
     2. Bullish Pattern: Yesterday's candle is green (Close > Open) with Hammer or Bullish Engulfing
     3. Follow-through Candle: Today's Latest Close > Yesterday's High (Prev High)
@@ -371,9 +371,9 @@ def evaluate_nifty500_stock(
     df["VOL_SMA_20"] = df["volume"].rolling(20).mean()
     df["RSI_14"] = compute_rsi(df["close"], 14)
 
-    c_prev2 = df.iloc[-3]   # Day before yesterday (for Engulfing reference)
-    c_yest = df.iloc[-2]    # कालची कॅन्डल (Yesterday)
-    c_today = df.iloc[-1]   # आजची कॅन्डल (Today / Latest)
+    c_prev2 = df.iloc[-3]
+    c_yest = df.iloc[-2]
+    c_today = df.iloc[-1]
 
     close_today = float(c_today["close"])
     vol_today = float(c_today["volume"])
@@ -384,7 +384,6 @@ def evaluate_nifty500_stock(
     if turnover < min_turnover:
         return None
 
-    # --- नियम १: सपोर्ट झोन (कालचा Low 200 EMA किंवा 50 EMA च्या 2% च्या आत आणि क्लोजिंग सपोर्टच्या वर) ---
     y_low = float(c_yest["low"])
     y_close = float(c_yest["close"])
     y_open = float(c_yest["open"])
@@ -399,7 +398,6 @@ def evaluate_nifty500_stock(
         return None
     support_used = "200 EMA" if near_200 else "50 EMA"
 
-    # --- नियम २: बुलीश पॅटर्न (कालची कॅन्डल हिरवी Close > Open असून Hammer किंवा Bullish Engulfing) ---
     if not (y_close > y_open):
         return None
 
@@ -421,11 +419,9 @@ def evaluate_nifty500_stock(
         return None
     pattern_matched = "Bullish Engulfing" if is_engulfing else "Hammer"
 
-    # --- नियम ३: फॉलो-थ्रू कॅन्डल (आजची बंद किंमत Latest Close > कालच्या सर्वोच्च किंमतीच्या Prev High) ---
     if not (close_today > y_high):
         return None
 
-    # --- नियम ४: व्हॉल्यूम पाठबळ (आजचा व्हॉल्यूम > 20 SMA Volume) ---
     vol_sma20 = float(c_today["VOL_SMA_20"]) if pd.notna(c_today["VOL_SMA_20"]) else 0.0
     if vol_sma20 <= 0 or vol_today <= vol_sma20:
         return None
@@ -433,7 +429,6 @@ def evaluate_nifty500_stock(
     if vol_ratio < min_vol_ratio:
         return None
 
-    # --- नियम ५: RSI आणि ट्रेंड (कालचा RSI 30 ते 48 दरम्यान, आजचा RSI > कालचा RSI, आणि 10 EMA > 30 EMA) ---
     rsi_yest = float(c_yest["RSI_14"])
     rsi_today = float(c_today["RSI_14"])
     ema10_today = float(c_today["EMA_10"])
@@ -684,10 +679,16 @@ with tab_indices:
                     st.error(f"{label}: {err}")
                 else:
                     st.metric(label="Spot LTP", value=f"{summary['spot']:,.2f}", delta=summary["trend"])
-                    st.error(f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  
-(CE Chg OI: {summary['res1_chg_oi']:+,} | R2: {int(summary['resistance_2']):,})")
-                    st.success(f"🟢 **Support 1:** {int(summary['support_1']):,}  
-(PE Chg OI: {summary['sup1_chg_oi']:+,} | S2: {int(summary['support_2']):,})")
+                    res_msg = (
+                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  \n"
+                        f"(CE Chg OI: {summary['res1_chg_oi']:+,} | R2: {int(summary['resistance_2']):,})"
+                    )
+                    sup_msg = (
+                        f"🟢 **Support 1:** {int(summary['support_1']):,}  \n"
+                        f"(PE Chg OI: {summary['sup1_chg_oi']:+,} | S2: {int(summary['support_2']):,})"
+                    )
+                    st.error(res_msg)
+                    st.success(sup_msg)
                     st.caption(f"Chg OI PCR: **{summary['pcr_chg']}** | Total CE Chg: {summary['total_ce_chg']:+,} | PE Chg: {summary['total_pe_chg']:+,}")
                     detailed_tables[label] = summary["df_oc"]
 
@@ -943,7 +944,6 @@ with tab_news:
         progress_n = st.progress(0)
         status_n = st.empty()
 
-        # First fetch broader Indian Stock Market headlines (Mon-Sun)
         market_news = fetch_stock_news("Indian Stock Market Nifty Sensex", days_window=7)
         if market_news:
             st.markdown("### 🌐 Broad Market Updates (Mon–Sun)")
@@ -1007,10 +1007,10 @@ with tab_news:
             for item in all_news_hits:
                 with st.expander(f"{item['Sentiment']} | {item['Stock']} ({item['Sector']})", expanded=False):
                     for n in item["All_News"]:
-                        st.markdown(
-                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  
-"
+                        line_md = (
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
                             f"  👉 [Read Full Article (English)]({n['eng_link']})"
                         )
+                        st.markdown(line_md)
         else:
             st.info("निवडलेल्या निकषांनुसार सोमवार ते रविवारच्या कालावधीतील बातम्या आढळल्या नाहीत.")
