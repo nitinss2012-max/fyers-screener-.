@@ -1,4 +1,4 @@
-fyers-apiv3
+streamlit
 pandas
 numpy
-streamlit
+pytz
