@@ -137,6 +137,17 @@ def save_alert_state(state):
         json.dump(state, f, ensure_ascii=False)
 
 
+def dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_html, push_title, push_body, alert_row, sent_set, state):
+    if dedup_key in sent_set:
+        return False
+    send_telegram_alert(tg_token, tg_chat_id, tg_html)
+    send_mobile_push_alert(ntfy_topic, push_title, push_body)
+    sent_set.add(dedup_key)
+    state["alerts"].insert(0, alert_row)
+    state["alerts"] = state["alerts"][:80]
+    return True
+
+
 def extract_auth_code(raw_input):
     text = raw_input.strip()
     if "auth_code=" in text:
@@ -273,6 +284,33 @@ def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
         universe.append((fyers_sym, short_name, sector))
 
     return universe
+
+
+def build_deduplicated_combined_universe(fno_list, n500_list):
+    """
+    Merges F&O and Nifty 500 lists without duplicating stocks that appear in both.
+    Preserves source tag (F&O + N500 / F&O / Nifty 500).
+    """
+    fno_map = {sym: (sym, sname, sec) for sym, sname, sec in fno_list}
+    n500_map = {sym: (sym, sname, sec) for sym, sname, sec in n500_list}
+
+    combined = []
+    seen = set()
+
+    for sym, (f_sym, sname, sec) in fno_map.items():
+        if sym in seen:
+            continue
+        seen.add(sym)
+        src_tag = "F&O + N500" if sym in n500_map else "F&O"
+        combined.append((f_sym, sname, sec, src_tag))
+
+    for sym, (n_sym, sname, sec) in n500_map.items():
+        if sym in seen:
+            continue
+        seen.add(sym)
+        combined.append((n_sym, sname, sec, "Nifty 500"))
+
+    return combined
 
 
 def get_candles(fyers, symbol, resolution, days_back):
@@ -639,14 +677,6 @@ def detect_pre_momentum_5m(
     require_vwap_ema=True,
     require_orb_or_pdhl_vol=True,
 ):
-    """
-    मोठी इंट्राडे मूव्ह सुरू होण्यापूर्वीच संभाव्य स्टॉक्स शोधणारे प्री-मोमेंटम पॅरामीटर्स:
-    1. Volume Build-up: 5m व्हॉल्यूम वाढत आहे (>= vol_mult)
-    2. Narrow Range / Squeeze: मागील काही 5m कॅन्डल्सची रेंज आकुंचन पावलेली (<= squeeze_pct)
-    3. VWAP & Intraday 9/20 EMA Alignment: रेंज संकोचासोबत किंमत VWAP आणि 9/20 EMA च्या वर (Bullish) किंवा खाली (Bearish) टिकून राहणे
-    4. Previous Day High/Low किंवा Opening Range (9:15–9:20) जवळ व्हॉल्यूम उडी
-    5. Early RSI Shift: 5m RSI(14) वाढता व थ्रेशोल्डपेक्षा जास्त/कमी
-    """
     if df_5m is None or df_5m.empty or len(df_5m) < 25:
         return None
 
@@ -660,13 +690,11 @@ def detect_pre_momentum_5m(
     if len(day_df) < 3:
         return None
 
-    # Intraday VWAP गणना (फक्त आजच्या सत्राच्या कॅन्डल्सवरून)
     typical_price = (day_df["high"] + day_df["low"] + day_df["close"]) / 3.0
     cum_pv = (typical_price * day_df["volume"]).cumsum()
     cum_vol = day_df["volume"].cumsum().replace(0, float("nan"))
     day_df["VWAP"] = (cum_pv / cum_vol).fillna(day_df["close"])
 
-    # Opening Range (9:15–9:20 ची पहिली 5m कॅन्डल)
     orb_bar = day_df.iloc[0]
     orb_high = float(orb_bar["high"])
     orb_low = float(orb_bar["low"])
@@ -680,7 +708,6 @@ def detect_pre_momentum_5m(
     cur_vol = float(cur["volume"])
     vol_ratio = round(cur_vol / avg_vol, 2) if avg_vol > 0 else 0.0
 
-    # रेंज संकोच (Consolidation Range %)
     cons_high = float(prev_bars["high"].max())
     cons_low = float(prev_bars["low"].min())
     cons_range_pct = ((cons_high - cons_low) / cons_low) * 100.0 if cons_low > 0 else 999.0
@@ -693,7 +720,6 @@ def detect_pre_momentum_5m(
     ema9_now = float(cur["EMA_9"])
     ema20_now = float(cur["EMA_20"])
 
-    # मागील दिवसाचा High / Low
     pdh, pdl = None, None
     if df_daily is not None and not df_daily.empty:
         prev_d = df_daily[df_daily["datetime"].dt.date < last_date]
@@ -701,7 +727,6 @@ def detect_pre_momentum_5m(
             pdh = float(prev_d["high"].iloc[-1])
             pdl = float(prev_d["low"].iloc[-1])
 
-    # महत्त्वाच्या लेव्हल्सजवळची स्थिती (Range High/Low, 9:15–9:20 ORB High/Low, Previous Day High/Low)
     dist_cons_high = ((cons_high - c_close) / cons_high) * 100.0 if cons_high > 0 else 999.0
     dist_cons_low = ((c_close - cons_low) / cons_low) * 100.0 if cons_low > 0 else 999.0
 
@@ -714,15 +739,12 @@ def detect_pre_momentum_5m(
     is_squeeze = cons_range_pct <= squeeze_pct
     vol_building = vol_ratio >= vol_mult
 
-    # VWAP व Intraday 9/20 EMA वर/खाली टिकून राहण्याची अट
     bull_vwap_ema_ok = (c_close > vwap_now) and (c_close >= ema9_now) and (ema9_now >= ema20_now * 0.998)
     bear_vwap_ema_ok = (c_close < vwap_now) and (c_close <= ema9_now) and (ema9_now <= ema20_now * 1.002)
 
-    # PDH/PDL किंवा ORB 9:15-9:20 जवळ व्हॉल्यूम उडी
     bull_orb_or_pdh = near_orb_high or near_pdh
     bear_orb_or_pdl = near_orb_low or near_pdl
 
-    # Bullish Pre-Momentum
     bull_level_ok = bull_orb_or_pdh if require_orb_or_pdhl_vol else ((-0.25 <= dist_cons_high <= near_level_pct) or bull_orb_or_pdh)
     bull_trend_ok = (not require_vwap_ema) or bull_vwap_ema_ok
     bull_momentum = (c_close >= c_open) and (rsi_now >= min_rsi_5m) and (rsi_now >= rsi_prev)
@@ -748,7 +770,6 @@ def detect_pre_momentum_5m(
             "Setup": " | ".join(reasons),
         }
 
-    # Bearish Pre-Momentum
     bear_level_ok = bear_orb_or_pdl if require_orb_or_pdhl_vol else ((-0.25 <= dist_cons_low <= near_level_pct) or bear_orb_or_pdl)
     bear_trend_ok = (not require_vwap_ema) or bear_vwap_ema_ok
     bear_momentum = (c_close <= c_open) and (rsi_now <= (100.0 - min_rsi_5m)) and (rsi_now <= rsi_prev)
@@ -793,6 +814,13 @@ def run_background_alert_cycle(
     pre_min_rsi=52.0,
     require_vwap_ema=True,
     require_orb_or_pdhl_vol=True,
+    enable_n500_5rule=True,
+    n500_min_price=50.0,
+    n500_max_price=50000.0,
+    n500_min_vol_ratio=1.0,
+    n500_min_turnover=5_00_00_000,
+    n500_support_tol=0.02,
+    n500_exclude_bearish=True,
 ):
     if not cid or not token:
         return 0, "Fyers API / Token उपलब्ध नाही."
@@ -802,19 +830,17 @@ def run_background_alert_cycle(
     sent_set = set(state.get("sent_keys", []))
     new_count = 0
 
-    for fyers_symbol, short_name, sector in stock_universe:
+    for item in stock_universe:
+        fyers_symbol, short_name, sector = item[0], item[1], item[2]
         try:
-            df_d = get_candles(fyers, fyers_symbol, "D", 45)
+            df_d = get_candles(fyers, fyers_symbol, "D", 320 if enable_n500_5rule else 45)
             df_5m = get_candles(fyers, fyers_symbol, "5", 7)
             df_15m = get_candles(fyers, fyers_symbol, "15", 7)
 
-            if df_5m.empty:
-                continue
-
             tv_link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-            ltp = round(float(df_5m["close"].iloc[-1]), 2)
+            ltp = round(float(df_5m["close"].iloc[-1]), 2) if not df_5m.empty else 0.0
 
-            if enable_pre_momentum:
+            if enable_pre_momentum and not df_5m.empty:
                 pre_hit = detect_pre_momentum_5m(
                     df_5m=df_5m,
                     df_daily=df_d,
@@ -828,29 +854,25 @@ def run_background_alert_cycle(
                 if pre_hit:
                     p_bias = "Bullish" if pre_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{p_bias}|PreMom|{pre_hit['Time']}"
-                    if dedup_key not in sent_set:
-                        tg_text = (
-                            f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})\n"
-                            f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
-                            f"Setup: {pre_hit['Setup']}\n"
-                            f"<a href='{tv_link}'>Open Chart</a>"
-                        )
-                        push_title = f"{pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
-                        push_body = f"{pre_hit['Setup']} ({pre_hit['Time']})"
-                        send_telegram_alert(tg_token, tg_chat_id, tg_text)
-                        send_mobile_push_alert(ntfy_topic, push_title, push_body)
-                        sent_set.add(dedup_key)
+                    tg_text = (
+                        f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})\n"
+                        f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
+                        f"Setup: {pre_hit['Setup']}\n"
+                        f"<a href='{tv_link}'>Open Chart</a>"
+                    )
+                    push_title = f"{pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
+                    push_body = f"{pre_hit['Setup']} ({pre_hit['Time']})"
+                    alert_row = {
+                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                        "stock": short_name,
+                        "bias": pre_hit["Signal"],
+                        "ltp": pre_hit["LTP"],
+                        "detail": pre_hit["Setup"],
+                    }
+                    if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
-                        state["alerts"].insert(0, {
-                            "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                            "stock": short_name,
-                            "bias": pre_hit["Signal"],
-                            "ltp": pre_hit["LTP"],
-                            "detail": pre_hit["Setup"],
-                        })
-                        state["alerts"] = state["alerts"][:50]
 
-            if enable_1d_5m_confirm and not df_d.empty:
+            if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                 bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                 if bias:
                     confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=True)
@@ -859,30 +881,55 @@ def run_background_alert_cycle(
                     if confirmed or op_ok:
                         tag_type = "5m_Confirm" if confirmed else "15m_to_5m"
                         dedup_key = f"{short_name}|{bias}|{tag_type}|{trig_time or op_info}"
-                        if dedup_key not in sent_set:
-                            detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
-                            tg_text = (
-                                f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})\n"
-                                f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
-                                f"Pattern: {pattern_name} | {detail_str}\n"
-                                f"<a href='{tv_link}'>Open Chart</a>"
-                            )
-                            push_title = f"{'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
-                            push_body = f"{pattern_name} | 1D Vol {rel_vol}x | {detail_str}"
-
-                            send_telegram_alert(tg_token, tg_chat_id, tg_text)
-                            send_mobile_push_alert(ntfy_topic, push_title, push_body)
-
-                            sent_set.add(dedup_key)
+                        detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
+                        tg_text = (
+                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})\n"
+                            f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
+                            f"Pattern: {pattern_name} | {detail_str}\n"
+                            f"<a href='{tv_link}'>Open Chart</a>"
+                        )
+                        push_title = f"{'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
+                        push_body = f"{pattern_name} | 1D Vol {rel_vol}x | {detail_str}"
+                        alert_row = {
+                            "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                            "stock": short_name,
+                            "bias": bias,
+                            "ltp": ltp,
+                            "detail": detail_str,
+                        }
+                        if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                             new_count += 1
-                            state["alerts"].insert(0, {
-                                "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                                "stock": short_name,
-                                "bias": bias,
-                                "ltp": ltp,
-                                "detail": detail_str,
-                            })
-                            state["alerts"] = state["alerts"][:50]
+
+            if enable_n500_5rule and not df_d.empty:
+                n_row = evaluate_nifty500_stock(
+                    symbol=fyers_symbol,
+                    df=df_d,
+                    min_price=n500_min_price,
+                    max_price=n500_max_price,
+                    min_vol_ratio=n500_min_vol_ratio,
+                    min_turnover=n500_min_turnover,
+                    support_tol=n500_support_tol,
+                )
+                if n_row and not (n500_exclude_bearish and str(n_row.get("News Sentiment", "")).startswith("🔴 Bearish")):
+                    dedup_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
+                    detail_str = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
+                    tg_text = (
+                        f"<b>🎯 5-Rule Setup Match: {short_name}</b> ({sector})\n"
+                        f"Close: <b>₹{n_row['Close']}</b> | {detail_str}\n"
+                        f"RSI: {n_row['RSI_Yest_to_Now']}\n"
+                        f"<a href='{tv_link}'>Open Chart</a>"
+                    )
+                    push_title = f"SETUP MATCH: {short_name} ₹{n_row['Close']}"
+                    push_body = detail_str
+                    alert_row = {
+                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                        "stock": short_name,
+                        "bias": "🎯 5-Rule Match",
+                        "ltp": n_row["Close"],
+                        "detail": detail_str,
+                    }
+                    if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
+                        new_count += 1
         except Exception:
             pass
 
@@ -974,13 +1021,16 @@ with st.expander("📲 Background Mobile & Telegram Notification Settings (स�
             st.info(f"Telegram: {'✅ ' + msg_tg if ok_tg else '⚠️ ' + msg_tg} | Mobile Push: {'✅ ' + msg_pu if ok_pu else '⚠️ ' + msg_pu}")
 
 
-stock_list = load_stock_universe("fno_stocks.csv")
-st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
+fno_list = load_stock_universe("fno_stocks.csv")
+n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
+n500_list = load_stock_universe(n500_csv)
+merged_unique_list = build_deduplicated_combined_universe(fno_list, n500_list)
+st.caption(f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}")
 
-tab_indices, tab_fno, tab_n500, tab_news = st.tabs([
+# टॅब २ व टॅब ३ एकत्र करून Combined Screener तयार केला आहे
+tab_indices, tab_combined_screener, tab_news = st.tabs([
     "📈 Nifty, BankNifty & Sensex (OI Support & Resistance)",
-    "🕯️ FnO (1D Candlestick + 5m Confirmation)",
-    "🎯 Nifty 500 Exact Screener",
+    "⚡🎯 Combined FnO + Nifty 500 Screener (Unique Stocks)",
     "📰 Stock Market News (Mon–Sun)",
 ])
 
@@ -1050,7 +1100,10 @@ with tab_indices:
 
     render_indices_oi_dashboard()
 
-with tab_fno:
+with tab_combined_screener:
+    st.subheader("⚡🎯 एकत्रित FnO + Nifty 500 Screener (डबल नावे वगळून)")
+    st.caption("F&O आणि Nifty 500 मधील समान स्टॉक्सची नावे एकदाच घेऊन पॅरामीटर्समध्ये बसणारे स्टॉक्स शोधतो आणि त्यांचे Telegram व मोबाईल नोटिफिकेशन पाठवतो.")
+
     col1, col2, col3 = st.columns(3)
     with col1:
         min_vol_mult = st.slider("1D किमान व्हॉल्यूम (सरासरीच्या पट)", 1.0, 3.0, 1.3, 0.1)
@@ -1070,17 +1123,32 @@ with tab_fno:
     with p4:
         pre_min_rsi = st.slider("5m RSI थ्रेशोल्ड", 50.0, 65.0, 52.0, 1.0)
 
-    opt_c1, opt_c2 = st.columns(2)
+    with st.expander("🎯 5-Rule Technical Setup Parameters (मागील टॅब ३ चे पॅरामीटर्स)", expanded=False):
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            min_price = st.number_input("Min Price (₹)", min_value=1.0, value=50.0, step=10.0, key="comb_min_p")
+            max_price = st.number_input("Max Price (₹)", min_value=10.0, value=50000.0, step=500.0, key="comb_max_p")
+        with c2:
+            min_vol_ratio = st.slider("Min Volume Multiplier (vs 20 SMA)", 1.0, 5.0, 1.0, 0.1, key="comb_vol")
+            support_tol_pct = st.slider("EMA Support Tolerance (%)", 0.5, 5.0, 2.0, 0.25, key="comb_ret")
+        with c3:
+            min_turnover_cr = st.number_input("Min Turnover (₹ Cr)", min_value=0.1, value=5.0, step=1.0, key="comb_turn")
+            exclude_bearish = st.checkbox("Bearish News वगळा", value=True, key="comb_bear")
+
+    opt_c1, opt_c2, opt_c3 = st.columns(3)
     with opt_c1:
-        enable_pre_momentum = st.checkbox("⚡ Pre-Momentum स्टॉक्स शोधा (रेंज संकोच + व्हॉल्यूम + की-लेव्हल जवळ)", value=True)
-        require_vwap_ema = st.checkbox("📊 VWAP व 9/20 Intraday EMA वर/खाली टिकून राहण्याची अट लागू करा", value=True)
+        enable_pre_momentum = st.checkbox("⚡ Pre-Momentum स्टॉक्स शोधा", value=True)
+        require_vwap_ema = st.checkbox("📊 VWAP व 9/20 Intraday EMA अट लागू करा", value=True)
     with opt_c2:
-        enable_1d_5m_confirm = st.checkbox("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स दाखवा (ऐच्छिक)", value=False)
-        require_orb_or_pdhl_vol = st.checkbox("🎯 Previous Day High/Low किंवा 9:15–9:20 ORB जवळ व्हॉल्यूम आवश्यक ठेवा", value=True)
+        enable_n500_5rule = st.checkbox("🎯 5-Rule Setup मध्ये बसणारे स्टॉक्स शोधा", value=True)
+        require_orb_or_pdhl_vol = st.checkbox("🎯 PDH/PDL किंवा 9:15–9:20 ORB जवळ व्हॉल्यूम", value=True)
+    with opt_c3:
+        enable_1d_5m_confirm = st.checkbox("🕯️ 1D Candlestick + 5m कन्फर्मेशन दाखवा (ऐच्छिक)", value=False)
+        notify_on_scan = st.checkbox("📲 पॅरामीटर्समध्ये बसणाऱ्या स्टॉक्सचे Telegram + Mobile अलर्ट पाठवा", value=True)
 
     bg_col1, bg_col2 = st.columns([2, 1])
     with bg_col1:
-        bg_auto_920_945 = st.checkbox("📲 9:20 ते 9:45 AM दरम्यान दर 5 मिनिटांनी Telegram + Mobile Notification अलर्ट पाठवा", value=True)
+        bg_auto_920_945 = st.checkbox("🤖 9:20 ते 9:45 AM दरम्यान दर 5 मिनिटांनी ऑटो-स्कॅन व नोटिफिकेशन पाठवा", value=True)
     with bg_col2:
         run_bg_now = st.button("🔔 आताच बॅकग्राउंड अलर्ट चेक करा")
 
@@ -1091,7 +1159,7 @@ with tab_fno:
         cur_st = load_store()
         if run_bg_now or (bg_auto_920_945 and in_window):
             cnt, status_msg = run_background_alert_cycle(
-                stock_universe=stock_list,
+                stock_universe=merged_unique_list,
                 cid=cur_st.get("client_id", "").strip(),
                 token=cur_st.get("access_token", "").strip(),
                 tg_token=cur_st.get("telegram_bot_token", "").strip(),
@@ -1106,9 +1174,16 @@ with tab_fno:
                 pre_min_rsi=pre_min_rsi,
                 require_vwap_ema=require_vwap_ema,
                 require_orb_or_pdhl_vol=require_orb_or_pdhl_vol,
+                enable_n500_5rule=enable_n500_5rule,
+                n500_min_price=min_price,
+                n500_max_price=max_price,
+                n500_min_vol_ratio=min_vol_ratio,
+                n500_min_turnover=min_turnover_cr * 1_00_00_000,
+                n500_support_tol=support_tol_pct / 100.0,
+                n500_exclude_bearish=exclude_bearish,
             )
             if cnt > 0:
-                st.success(f"📲 {cnt} नवीन अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
+                st.success(f"📲 {cnt} नवीन स्टॉक्सचे अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
             elif run_bg_now:
                 st.caption(f"बॅकग्राउंड अलर्ट तपासणी पूर्ण ({status_msg}). नवीन अलर्ट नाहीत.")
 
@@ -1119,27 +1194,38 @@ with tab_fno:
 
     background_alert_watcher()
 
-    if st.button("🚀 Candlestick स्कॅन सुरू करा"):
+    if st.button("🚀 एकत्रित स्कॅन सुरू करा", type="primary"):
         current_store = load_store()
         active_token = current_store.get("access_token", "").strip()
         active_cid = current_store.get("client_id", "").strip()
+        tg_tok_val = current_store.get("telegram_bot_token", "").strip()
+        tg_cid_val = current_store.get("telegram_chat_id", "").strip()
+        ntfy_val = current_store.get("ntfy_topic", "").strip()
 
         if not active_token or not active_cid:
             st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
         else:
             fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
             pre_mom_list = []
+            five_rule_matches = []
             matches = []
             bullish_15_to_5 = []
             bearish_15_to_5 = []
+            errors = []
+
+            alert_state = load_alert_state()
+            sent_keys_set = set(alert_state.get("sent_keys", []))
+            sent_alerts_now = 0
+
             progress = st.progress(0)
             status_text = st.empty()
             is_full_day = scan_mode.startswith("संपूर्ण")
+            total = len(merged_unique_list)
 
-            for idx, (fyers_symbol, short_name, sector) in enumerate(stock_list):
-                status_text.text(f"स्कॅनिंग: {short_name} ({idx + 1}/{len(stock_list)})")
+            for idx, (fyers_symbol, short_name, sector, src_tag) in enumerate(merged_unique_list):
+                status_text.text(f"स्कॅनिंग (युनिक): {short_name} ({idx + 1}/{total})")
                 try:
-                    df_d = get_candles(fyers, fyers_symbol, "D", 45)
+                    df_d = get_candles(fyers, fyers_symbol, "D", 320 if enable_n500_5rule else 45)
                     df_5m = get_candles(fyers, fyers_symbol, "5", 7)
                     df_15m = get_candles(fyers, fyers_symbol, "15", 7)
 
@@ -1167,6 +1253,7 @@ with tab_fno:
                                 pre_mom_list.append({
                                     "Signal": p_hit["Signal"],
                                     "Stock": short_name,
+                                    "Group": src_tag,
                                     "Sector": sector,
                                     "Time": p_hit["Time"],
                                     "LTP": p_hit["LTP"],
@@ -1177,6 +1264,53 @@ with tab_fno:
                                     "Setup": p_hit["Setup"],
                                     "Chart": tv_url,
                                 })
+                                if notify_on_scan:
+                                    d_key = f"{short_name}|{'Bullish' if p_is_bull else 'Bearish'}|PreMom|{p_hit['Time']}"
+                                    t_html = (
+                                        f"<b>⚡ {p_hit['Signal']}: {short_name}</b> ({src_tag})\n"
+                                        f"LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}\n"
+                                        f"Setup: {p_hit['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
+                                    )
+                                    a_row = {
+                                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                        "stock": short_name,
+                                        "bias": p_hit["Signal"],
+                                        "ltp": p_hit["LTP"],
+                                        "detail": p_hit["Setup"],
+                                    }
+                                    if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"{p_hit['Signal']}: {short_name} ₹{p_hit['LTP']}", p_hit["Setup"], a_row, sent_keys_set, alert_state):
+                                        sent_alerts_now += 1
+
+                    if enable_n500_5rule and not df_d.empty:
+                        n_row = evaluate_nifty500_stock(
+                            symbol=fyers_symbol,
+                            df=df_d,
+                            min_price=min_price,
+                            max_price=max_price,
+                            min_vol_ratio=min_vol_ratio,
+                            min_turnover=min_turnover_cr * 1_00_00_000,
+                            support_tol=support_tol_pct / 100.0,
+                        )
+                        if n_row and not (exclude_bearish and str(n_row.get("News Sentiment", "")).startswith("🔴 Bearish")):
+                            n_row["Stock"] = short_name
+                            n_row["Group"] = src_tag
+                            five_rule_matches.append(n_row)
+                            if notify_on_scan:
+                                d_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
+                                det_s = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
+                                t_html = (
+                                    f"<b>🎯 5-Rule Match: {short_name}</b> ({src_tag})\n"
+                                    f"Close: <b>₹{n_row['Close']}</b> | {det_s}\nRSI: {n_row['RSI_Yest_to_Now']}\n<a href='{tv_url}'>Open Chart</a>"
+                                )
+                                a_row = {
+                                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                    "stock": short_name,
+                                    "bias": "🎯 5-Rule Match",
+                                    "ltp": n_row["Close"],
+                                    "detail": det_s,
+                                }
+                                if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"5-Rule Match: {short_name} ₹{n_row['Close']}", det_s, a_row, sent_keys_set, alert_state):
+                                    sent_alerts_now += 1
 
                     if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                         bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
@@ -1191,6 +1325,7 @@ with tab_fno:
                                     matches.append({
                                         "Signal": sig_label,
                                         "Stock": short_name,
+                                        "Group": src_tag,
                                         "Sector": sector,
                                         "1D_Pattern": pattern_name,
                                         "5m_Confirm_Time": trig_time,
@@ -1203,6 +1338,7 @@ with tab_fno:
                                 if op_ok:
                                     row_item = {
                                         "Stock": short_name,
+                                        "Group": src_tag,
                                         "Sector": sector,
                                         "1D_Pattern": pattern_name,
                                         "15m_to_5m_Close": op_info,
@@ -1214,25 +1350,59 @@ with tab_fno:
                                         bullish_15_to_5.append(row_item)
                                     else:
                                         bearish_15_to_5.append(row_item)
-                    time.sleep(0.15)
-                except Exception:
-                    pass
-                progress.progress((idx + 1) / len(stock_list))
 
-            status_text.text("स्कॅनिंग पूर्ण झाले.")
+                    if (idx + 1) % 10 == 0:
+                        time.sleep(0.15)
+                except Exception as e:
+                    if len(errors) < 5:
+                        errors.append(f"{short_name}: {e}")
+                progress.progress((idx + 1) / total)
+
+            alert_state["sent_keys"] = list(sent_keys_set)
+            save_alert_state(alert_state)
+            status_text.text("एकत्रित स्कॅनिंग पूर्ण झाले.")
+
+            if sent_alerts_now > 0:
+                st.success(f"📲 {sent_alerts_now} नवीन स्टॉक्सचे नोटिफिकेशन Telegram आणि मोबाईलवर पाठवले आहेत!")
+
+            if errors:
+                st.warning("काही स्टॉक्स स्कॅन करताना एरर आले:")
+                for err in errors:
+                    st.code(err)
 
             if enable_pre_momentum:
                 st.subheader("⚡ मोठी मूव्ह होण्याआधीचे Pre-Momentum स्टॉक्स (VWAP/EMA + Squeeze + PDH/PDL/ORB Vol)")
                 if pre_mom_list:
-                    st.success(f"🔥 संभाव्य मोमेंटमपूर्वीचे {len(pre_mom_list)} स्टॉक्स सापडले!")
+                    df_pre = pd.DataFrame(pre_mom_list).drop_duplicates(subset=["Stock", "Signal", "Time"])
+                    st.success(f"🔥 पॅरामीटर्समध्ये बसणारे {len(df_pre)} Pre-Momentum स्टॉक्स सापडले!")
                     st.dataframe(
-                        pd.DataFrame(pre_mom_list),
+                        df_pre,
                         column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                         use_container_width=True,
                         hide_index=True
                     )
                 else:
                     st.info("सध्याच्या Pre-Momentum निकषांनुसार कोणताही स्टॉक आढळला नाही.")
+                st.divider()
+
+            if enable_n500_5rule:
+                st.subheader("🎯 पॅरामीटर्समध्ये बसणारे स्टॉक्स (5-Rule Technical Setup - युनिक यादी)")
+                if five_rule_matches:
+                    df_5r = pd.DataFrame(five_rule_matches).drop_duplicates(subset=["Stock"])
+                    cols_5r = [
+                        "Stock", "Group", "Close", "Prev_High", "Support_EMA", "Yest_Pattern",
+                        "RSI_Yest_to_Now", "Vol_Spike_x", "Turnover_Cr", "News Sentiment", "Chart"
+                    ]
+                    df_5r = df_5r[[c for c in cols_5r if c in df_5r.columns]]
+                    st.success(f"✅ पॅरामीटर्स पूर्ण करणारे {len(df_5r)} युनिक स्टॉक्स सापडले!")
+                    st.dataframe(
+                        df_5r,
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info("सध्याच्या 5-Rule पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
                 st.divider()
 
             if enable_1d_5m_confirm:
@@ -1242,9 +1412,10 @@ with tab_fno:
                 with col_b:
                     st.markdown("### 🟢 Bullish स्टॉक्सची यादी")
                     if bullish_15_to_5:
-                        st.success(f"एकूण {len(bullish_15_to_5)} Bullish स्टॉक्स")
+                        df_b15 = pd.DataFrame(bullish_15_to_5).drop_duplicates(subset=["Stock"])
+                        st.success(f"एकूण {len(df_b15)} Bullish स्टॉक्स")
                         st.dataframe(
-                            pd.DataFrame(bullish_15_to_5),
+                            df_b15,
                             column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                             use_container_width=True,
                             hide_index=True
@@ -1255,9 +1426,10 @@ with tab_fno:
                 with col_s:
                     st.markdown("### 🔴 Bearish स्टॉक्सची यादी")
                     if bearish_15_to_5:
-                        st.error(f"एकूण {len(bearish_15_to_5)} Bearish स्टॉक्स")
+                        df_s15 = pd.DataFrame(bearish_15_to_5).drop_duplicates(subset=["Stock"])
+                        st.error(f"एकूण {len(df_s15)} Bearish स्टॉक्स")
                         st.dataframe(
-                            pd.DataFrame(bearish_15_to_5),
+                            df_s15,
                             column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                             use_container_width=True,
                             hide_index=True
@@ -1268,9 +1440,10 @@ with tab_fno:
                 st.divider()
                 st.subheader("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
                 if matches:
-                    st.success(f"🎉 एकूण {len(matches)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
+                    df_m15 = pd.DataFrame(matches).drop_duplicates(subset=["Stock", "Signal"])
+                    st.success(f"🎉 एकूण {len(df_m15)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
                     st.dataframe(
-                        pd.DataFrame(matches),
+                        df_m15,
                         column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                         use_container_width=True,
                         hide_index=True
@@ -1278,113 +1451,13 @@ with tab_fno:
                 else:
                     st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
 
-with tab_n500:
-    st.subheader("🎯 Nifty 500 Exact Stock Screener")
-    st.caption(
-        "नियम: १) कालचा Low 200 EMA किंवा 50 EMA च्या २% च्या आत व क्लोज सपोर्टवर | "
-        "२) कालची हिरवी कॅन्डल (Hammer / Bullish Engulfing) | "
-        "३) आजचा Close > कालचा High | "
-        "४) आजचा Volume > 20 SMA Volume | "
-        "५) कालचा RSI(14) ३०–४८, आजचा RSI वाढलेला व 10 EMA > 30 EMA"
-    )
-
-    with st.expander("⚙️ Screener Parameters", expanded=True):
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            min_price = st.number_input("Min Price (₹)", min_value=1.0, value=50.0, step=10.0, key="n500_min_p")
-            max_price = st.number_input("Max Price (₹)", min_value=10.0, value=50000.0, step=500.0, key="n500_max_p")
-        with c2:
-            min_vol_ratio = st.slider("Min Volume Multiplier (vs 20 SMA)", 1.0, 5.0, 1.0, 0.1, key="n500_vol")
-            support_tol_pct = st.slider("EMA Support Tolerance (%)", 0.5, 5.0, 2.0, 0.25, key="n500_ret")
-        with c3:
-            min_turnover_cr = st.number_input("Min Turnover (₹ Cr)", min_value=0.1, value=5.0, step=1.0, key="n500_turn")
-            exclude_bearish = st.checkbox("Bearish News वगळा", value=True, key="n500_bear")
-
-    n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
-    n500_list = load_stock_universe(n500_csv)
-    st.caption(f"Loaded Nifty 500 Stocks: {len(n500_list)} ({n500_csv})")
-
-    if st.button("🔍 Scan Nifty 500", type="primary", key="n500_scan_btn"):
-        current_store = load_store()
-        active_token = current_store.get("access_token", "").strip()
-        active_cid = current_store.get("client_id", "").strip()
-
-        if not active_token or not active_cid:
-            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token सेट करा.")
-        elif not n500_list:
-            st.warning("`nifty500_stocks.csv` किंवा `ind_nifty500list.csv` फाइल सापडली नाही. ती GitHub रिपॉझिटरीमध्ये `app.py` सोबत ठेवा.")
-        else:
-            fyers_client = fyersModel.FyersModel(
-                client_id=active_cid, is_async=False, token=active_token, log_path=""
-            )
-            errors = []
-            results = []
-            progress = st.progress(0)
-            status_box = st.empty()
-            total = len(n500_list)
-
-            for idx, item in enumerate(n500_list, start=1):
-                sym = item[0] if isinstance(item, (tuple, list)) else str(item)
-                short_name = item[1] if isinstance(item, (tuple, list)) and len(item) > 1 else sym
-                status_box.text(f"Scanning: {short_name} ({idx}/{total})")
-                try:
-                    df_sym = fetch_fyers_history_df(fyers_client, sym, resolution="D", days_back=320)
-                    if df_sym is None or df_sym.empty:
-                        continue
-                    row = evaluate_nifty500_stock(
-                        symbol=sym,
-                        df=df_sym,
-                        min_price=min_price,
-                        max_price=max_price,
-                        min_vol_ratio=min_vol_ratio,
-                        min_turnover=min_turnover_cr * 1_00_00_000,
-                        support_tol=support_tol_pct / 100.0,
-                    )
-                    if row:
-                        if exclude_bearish and str(row.get("News Sentiment", "")).startswith("🔴 Bearish"):
-                            continue
-                        row["Stock"] = short_name
-                        results.append(row)
-                except Exception as e:
-                    if len(errors) < 5:
-                        errors.append(f"{sym}: {e}")
-
-                if idx % 10 == 0:
-                    time.sleep(0.2)
-                progress.progress(idx / total)
-
-            progress.empty()
-            status_box.empty()
-
-            if errors:
-                st.warning("काही स्टॉक्स स्कॅन करताना एरर आले:")
-                for err in errors:
-                    st.code(err)
-
-            if results:
-                df_res = pd.DataFrame(results)
-                cols_order = [
-                    "Stock", "Close", "Prev_High", "Support_EMA", "Yest_Pattern",
-                    "RSI_Yest_to_Now", "Vol_Spike_x", "Turnover_Cr", "News Sentiment", "Chart"
-                ]
-                df_res = df_res[[c for c in cols_order if c in df_res.columns]]
-                st.success(f"सर्व ५ अटी पूर्ण करणारे {len(df_res)} स्टॉक्स सापडले.")
-                st.dataframe(
-                    df_res,
-                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
-
 with tab_news:
     st.subheader("📰 Monday to Sunday Stock Market News Updates (English)")
     st.markdown("या टॅबमध्ये **सोमवार ते रविवार (संपूर्ण ७ दिवसांच्या)** स्टॉक मार्केट आणि F&O स्टॉक्सच्या ताज्या बातम्या English मध्ये तपासल्या जातात.")
 
     col_n1, col_n2 = st.columns([2, 1])
     with col_n1:
-        news_limit = st.slider("किती F&O स्टॉक्सच्या सोमवार ते रविवार बातम्या तपासायच्या?", 20, len(stock_list), min(60, len(stock_list)), 10)
+        news_limit = st.slider("किती स्टॉक्सच्या सोमवार ते रविवार बातम्या तपासायच्या?", 20, len(merged_unique_list), min(60, len(merged_unique_list)), 10)
     with col_n2:
         sentiment_choice = st.selectbox("Sentiment Filter", ["All (Bullish, Bearish & Neutral)", "Bullish Only", "Bearish Only"])
 
@@ -1402,8 +1475,8 @@ with tab_news:
                 )
             st.divider()
 
-        target_stocks = stock_list[:news_limit]
-        for idx, (_, short_name, sector) in enumerate(target_stocks):
+        target_stocks = merged_unique_list[:news_limit]
+        for idx, (_, short_name, sector, _) in enumerate(target_stocks):
             status_n.text(f"Fetching Mon–Sun news: {short_name} ({idx + 1}/{len(target_stocks)})")
             news_items = fetch_stock_news(short_name, days_window=7)
             if news_items:
