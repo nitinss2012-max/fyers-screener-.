@@ -629,11 +629,171 @@ def check_5min_confirmation(df_5m, bias, full_day=True):
     return False, None
 
 
-def run_background_alert_cycle(stock_universe, cid, token, tg_token, tg_chat_id, ntfy_topic, min_vol_mult=1.3):
+def detect_pre_momentum_5m(
+    df_5m,
+    df_daily=None,
+    vol_mult=1.5,
+    squeeze_pct=1.2,
+    near_level_pct=0.45,
+    min_rsi_5m=52.0,
+    require_vwap_ema=True,
+    require_orb_or_pdhl_vol=True,
+):
     """
-    Runs 5m + 1D scan and dispatches new alerts to Telegram + Mobile Notification (ntfy)
-    even when the user switches to other apps or keeps browser in background.
+    मोठी इंट्राडे मूव्ह सुरू होण्यापूर्वीच संभाव्य स्टॉक्स शोधणारे प्री-मोमेंटम पॅरामीटर्स:
+    1. Volume Build-up: 5m व्हॉल्यूम वाढत आहे (>= vol_mult)
+    2. Narrow Range / Squeeze: मागील काही 5m कॅन्डल्सची रेंज आकुंचन पावलेली (<= squeeze_pct)
+    3. VWAP & Intraday 9/20 EMA Alignment: रेंज संकोचासोबत किंमत VWAP आणि 9/20 EMA च्या वर (Bullish) किंवा खाली (Bearish) टिकून राहणे
+    4. Previous Day High/Low किंवा Opening Range (9:15–9:20) जवळ व्हॉल्यूम उडी
+    5. Early RSI Shift: 5m RSI(14) वाढता व थ्रेशोल्डपेक्षा जास्त/कमी
     """
+    if df_5m is None or df_5m.empty or len(df_5m) < 25:
+        return None
+
+    df_calc = df_5m.copy()
+    df_calc["RSI_5m"] = compute_rsi(df_calc["close"], 14)
+    df_calc["EMA_9"] = df_calc["close"].ewm(span=9, adjust=False).mean()
+    df_calc["EMA_20"] = df_calc["close"].ewm(span=20, adjust=False).mean()
+
+    last_date = df_calc["datetime"].dt.date.iloc[-1]
+    day_df = df_calc[df_calc["datetime"].dt.date == last_date].reset_index(drop=True)
+    if len(day_df) < 3:
+        return None
+
+    # Intraday VWAP गणना (फक्त आजच्या सत्राच्या कॅन्डल्सवरून)
+    typical_price = (day_df["high"] + day_df["low"] + day_df["close"]) / 3.0
+    cum_pv = (typical_price * day_df["volume"]).cumsum()
+    cum_vol = day_df["volume"].cumsum().replace(0, float("nan"))
+    day_df["VWAP"] = (cum_pv / cum_vol).fillna(day_df["close"])
+
+    # Opening Range (9:15–9:20 ची पहिली 5m कॅन्डल)
+    orb_bar = day_df.iloc[0]
+    orb_high = float(orb_bar["high"])
+    orb_low = float(orb_bar["low"])
+
+    cur = day_df.iloc[-1]
+    prev_bars = day_df.iloc[-7:-1] if len(day_df) >= 7 else day_df.iloc[:-1]
+    if prev_bars.empty:
+        return None
+
+    avg_vol = float(prev_bars["volume"].mean())
+    cur_vol = float(cur["volume"])
+    vol_ratio = round(cur_vol / avg_vol, 2) if avg_vol > 0 else 0.0
+
+    # रेंज संकोच (Consolidation Range %)
+    cons_high = float(prev_bars["high"].max())
+    cons_low = float(prev_bars["low"].min())
+    cons_range_pct = ((cons_high - cons_low) / cons_low) * 100.0 if cons_low > 0 else 999.0
+
+    c_close = float(cur["close"])
+    c_open = float(cur["open"])
+    rsi_now = float(cur["RSI_5m"])
+    rsi_prev = float(day_df.iloc[-2]["RSI_5m"])
+    vwap_now = float(cur["VWAP"])
+    ema9_now = float(cur["EMA_9"])
+    ema20_now = float(cur["EMA_20"])
+
+    # मागील दिवसाचा High / Low
+    pdh, pdl = None, None
+    if df_daily is not None and not df_daily.empty:
+        prev_d = df_daily[df_daily["datetime"].dt.date < last_date]
+        if not prev_d.empty:
+            pdh = float(prev_d["high"].iloc[-1])
+            pdl = float(prev_d["low"].iloc[-1])
+
+    # महत्त्वाच्या लेव्हल्सजवळची स्थिती (Range High/Low, 9:15–9:20 ORB High/Low, Previous Day High/Low)
+    dist_cons_high = ((cons_high - c_close) / cons_high) * 100.0 if cons_high > 0 else 999.0
+    dist_cons_low = ((c_close - cons_low) / cons_low) * 100.0 if cons_low > 0 else 999.0
+
+    near_orb_high = orb_high > 0 and (-0.30 <= ((orb_high - c_close) / orb_high) * 100.0 <= near_level_pct)
+    near_orb_low = orb_low > 0 and (-0.30 <= ((c_close - orb_low) / orb_low) * 100.0 <= near_level_pct)
+
+    near_pdh = pdh is not None and pdh > 0 and (-0.30 <= ((pdh - c_close) / pdh) * 100.0 <= near_level_pct)
+    near_pdl = pdl is not None and pdl > 0 and (-0.30 <= ((c_close - pdl) / pdl) * 100.0 <= near_level_pct)
+
+    is_squeeze = cons_range_pct <= squeeze_pct
+    vol_building = vol_ratio >= vol_mult
+
+    # VWAP व Intraday 9/20 EMA वर/खाली टिकून राहण्याची अट
+    bull_vwap_ema_ok = (c_close > vwap_now) and (c_close >= ema9_now) and (ema9_now >= ema20_now * 0.998)
+    bear_vwap_ema_ok = (c_close < vwap_now) and (c_close <= ema9_now) and (ema9_now <= ema20_now * 1.002)
+
+    # PDH/PDL किंवा ORB 9:15-9:20 जवळ व्हॉल्यूम उडी
+    bull_orb_or_pdh = near_orb_high or near_pdh
+    bear_orb_or_pdl = near_orb_low or near_pdl
+
+    # Bullish Pre-Momentum
+    bull_level_ok = bull_orb_or_pdh if require_orb_or_pdhl_vol else ((-0.25 <= dist_cons_high <= near_level_pct) or bull_orb_or_pdh)
+    bull_trend_ok = (not require_vwap_ema) or bull_vwap_ema_ok
+    bull_momentum = (c_close >= c_open) and (rsi_now >= min_rsi_5m) and (rsi_now >= rsi_prev)
+
+    if vol_building and is_squeeze and bull_level_ok and bull_trend_ok and bull_momentum:
+        reasons = [f"Vol {vol_ratio}x", f"Range {round(cons_range_pct, 2)}%", f"RSI {round(rsi_now, 1)}"]
+        if bull_vwap_ema_ok:
+            reasons.append("Above VWAP & 9/20 EMA")
+        if near_orb_high:
+            reasons.append("9:15–9:20 ORB High Zone")
+        if near_pdh:
+            reasons.append("Prev Day High Zone")
+        if not bull_orb_or_pdh and (-0.25 <= dist_cons_high <= near_level_pct):
+            reasons.append("Near Range High")
+        return {
+            "Signal": "🟢 Pre-Bullish",
+            "Time": cur["datetime"].strftime("%H:%M"),
+            "LTP": round(c_close, 2),
+            "VWAP": round(vwap_now, 2),
+            "5m_Vol_x": vol_ratio,
+            "Range_%": round(cons_range_pct, 2),
+            "RSI_5m": round(rsi_now, 1),
+            "Setup": " | ".join(reasons),
+        }
+
+    # Bearish Pre-Momentum
+    bear_level_ok = bear_orb_or_pdl if require_orb_or_pdhl_vol else ((-0.25 <= dist_cons_low <= near_level_pct) or bear_orb_or_pdl)
+    bear_trend_ok = (not require_vwap_ema) or bear_vwap_ema_ok
+    bear_momentum = (c_close <= c_open) and (rsi_now <= (100.0 - min_rsi_5m)) and (rsi_now <= rsi_prev)
+
+    if vol_building and is_squeeze and bear_level_ok and bear_trend_ok and bear_momentum:
+        reasons = [f"Vol {vol_ratio}x", f"Range {round(cons_range_pct, 2)}%", f"RSI {round(rsi_now, 1)}"]
+        if bear_vwap_ema_ok:
+            reasons.append("Below VWAP & 9/20 EMA")
+        if near_orb_low:
+            reasons.append("9:15–9:20 ORB Low Zone")
+        if near_pdl:
+            reasons.append("Prev Day Low Zone")
+        if not bear_orb_or_pdl and (-0.25 <= dist_cons_low <= near_level_pct):
+            reasons.append("Near Range Low")
+        return {
+            "Signal": "🔴 Pre-Bearish",
+            "Time": cur["datetime"].strftime("%H:%M"),
+            "LTP": round(c_close, 2),
+            "VWAP": round(vwap_now, 2),
+            "5m_Vol_x": vol_ratio,
+            "Range_%": round(cons_range_pct, 2),
+            "RSI_5m": round(rsi_now, 1),
+            "Setup": " | ".join(reasons),
+        }
+
+    return None
+
+
+def run_background_alert_cycle(
+    stock_universe,
+    cid,
+    token,
+    tg_token,
+    tg_chat_id,
+    ntfy_topic,
+    min_vol_mult=1.3,
+    enable_1d_5m_confirm=False,
+    enable_pre_momentum=True,
+    pre_vol_mult=1.5,
+    pre_squeeze_pct=1.2,
+    pre_near_pct=0.45,
+    pre_min_rsi=52.0,
+    require_vwap_ema=True,
+    require_orb_or_pdhl_vol=True,
+):
     if not cid or not token:
         return 0, "Fyers API / Token उपलब्ध नाही."
 
@@ -648,48 +808,81 @@ def run_background_alert_cycle(stock_universe, cid, token, tg_token, tg_chat_id,
             df_5m = get_candles(fyers, fyers_symbol, "5", 7)
             df_15m = get_candles(fyers, fyers_symbol, "15", 7)
 
-            if df_d.empty or df_5m.empty:
+            if df_5m.empty:
                 continue
 
-            bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
-            if not bias:
-                continue
+            tv_link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+            ltp = round(float(df_5m["close"].iloc[-1]), 2)
 
-            confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=True)
-            op_ok, op_info = check_first_15m_to_next_5m(df_15m, df_5m, bias)
-
-            if confirmed or op_ok:
-                tag_type = "5m_Confirm" if confirmed else "15m_to_5m"
-                dedup_key = f"{short_name}|{bias}|{tag_type}|{trig_time or op_info}"
-                if dedup_key in sent_set:
-                    continue
-
-                ltp = round(float(df_5m["close"].iloc[-1]), 2)
-                detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
-                tv_link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-
-                tg_text = (
-                    f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})\n"
-                    f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
-                    f"Pattern: {pattern_name} | {detail_str}\n"
-                    f"<a href='{tv_link}'>Open Chart</a>"
+            if enable_pre_momentum:
+                pre_hit = detect_pre_momentum_5m(
+                    df_5m=df_5m,
+                    df_daily=df_d,
+                    vol_mult=pre_vol_mult,
+                    squeeze_pct=pre_squeeze_pct,
+                    near_level_pct=pre_near_pct,
+                    min_rsi_5m=pre_min_rsi,
+                    require_vwap_ema=require_vwap_ema,
+                    require_orb_or_pdhl_vol=require_orb_or_pdhl_vol,
                 )
-                push_title = f"{'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
-                push_body = f"{pattern_name} | 1D Vol {rel_vol}x | {detail_str}"
+                if pre_hit:
+                    p_bias = "Bullish" if pre_hit["Signal"].startswith("🟢") else "Bearish"
+                    dedup_key = f"{short_name}|{p_bias}|PreMom|{pre_hit['Time']}"
+                    if dedup_key not in sent_set:
+                        tg_text = (
+                            f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})\n"
+                            f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
+                            f"Setup: {pre_hit['Setup']}\n"
+                            f"<a href='{tv_link}'>Open Chart</a>"
+                        )
+                        push_title = f"{pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
+                        push_body = f"{pre_hit['Setup']} ({pre_hit['Time']})"
+                        send_telegram_alert(tg_token, tg_chat_id, tg_text)
+                        send_mobile_push_alert(ntfy_topic, push_title, push_body)
+                        sent_set.add(dedup_key)
+                        new_count += 1
+                        state["alerts"].insert(0, {
+                            "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                            "stock": short_name,
+                            "bias": pre_hit["Signal"],
+                            "ltp": pre_hit["LTP"],
+                            "detail": pre_hit["Setup"],
+                        })
+                        state["alerts"] = state["alerts"][:50]
 
-                send_telegram_alert(tg_token, tg_chat_id, tg_text)
-                send_mobile_push_alert(ntfy_topic, push_title, push_body)
+            if enable_1d_5m_confirm and not df_d.empty:
+                bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
+                if bias:
+                    confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=True)
+                    op_ok, op_info = check_first_15m_to_next_5m(df_15m, df_5m, bias)
 
-                sent_set.add(dedup_key)
-                new_count += 1
-                state["alerts"].insert(0, {
-                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                    "stock": short_name,
-                    "bias": bias,
-                    "ltp": ltp,
-                    "detail": detail_str,
-                })
-                state["alerts"] = state["alerts"][:50]
+                    if confirmed or op_ok:
+                        tag_type = "5m_Confirm" if confirmed else "15m_to_5m"
+                        dedup_key = f"{short_name}|{bias}|{tag_type}|{trig_time or op_info}"
+                        if dedup_key not in sent_set:
+                            detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
+                            tg_text = (
+                                f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})\n"
+                                f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
+                                f"Pattern: {pattern_name} | {detail_str}\n"
+                                f"<a href='{tv_link}'>Open Chart</a>"
+                            )
+                            push_title = f"{'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
+                            push_body = f"{pattern_name} | 1D Vol {rel_vol}x | {detail_str}"
+
+                            send_telegram_alert(tg_token, tg_chat_id, tg_text)
+                            send_mobile_push_alert(ntfy_topic, push_title, push_body)
+
+                            sent_set.add(dedup_key)
+                            new_count += 1
+                            state["alerts"].insert(0, {
+                                "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                "stock": short_name,
+                                "bias": bias,
+                                "ltp": ltp,
+                                "detail": detail_str,
+                            })
+                            state["alerts"] = state["alerts"][:50]
         except Exception:
             pass
 
@@ -784,7 +977,6 @@ with st.expander("📲 Background Mobile & Telegram Notification Settings (स�
 stock_list = load_stock_universe("fno_stocks.csv")
 st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
 
-# मूळ रचनेनुसार टॅब्स: १) Index OI Support/Resistance, २) FnO, ३) Nifty 500, ४) News (शेवटी)
 tab_indices, tab_fno, tab_n500, tab_news = st.tabs([
     "📈 Nifty, BankNifty & Sensex (OI Support & Resistance)",
     "🕯️ FnO (1D Candlestick + 5m Confirmation)",
@@ -792,9 +984,6 @@ tab_indices, tab_fno, tab_n500, tab_news = st.tabs([
     "📰 Stock Market News (Mon–Sun)",
 ])
 
-# ==============================================================================
-# TAB 1: NIFTY, BANKNIFTY, SENSEX - CHANGE IN OI SUPPORT & RESISTANCE (15m AUTO)
-# ==============================================================================
 with tab_indices:
     st.subheader("📈 Nifty 50, BankNifty & Sensex — Change in OI Support & Resistance")
     st.caption("Call Change in OI (Call Writing) वरून Strong Resistance आणि Put Change in OI (Put Writing) वरून Strong Support दर १५ मिनिटांनी ऑटोमॅटिक अपडेट होतो.")
@@ -861,9 +1050,6 @@ with tab_indices:
 
     render_indices_oi_dashboard()
 
-# ==============================================================================
-# TAB 2: FnO (1D Candlestick + 5m Confirmation + Background Alerts)
-# ==============================================================================
 with tab_fno:
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -872,6 +1058,25 @@ with tab_fno:
         bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
     with col3:
         scan_mode = st.selectbox("5m कन्फर्मेशन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live)"])
+
+    st.markdown("#### ⚡ मोठी मूव्ह होण्याआधीचे Pre-Momentum पॅरामीटर्स (5m)")
+    p1, p2, p3, p4 = st.columns(4)
+    with p1:
+        pre_vol_mult = st.slider("5m व्हॉल्यूम बिल्ड-अप (x)", 1.1, 3.5, 1.5, 0.1)
+    with p2:
+        pre_squeeze_pct = st.slider("रेंज संकोच मर्यादा (%)", 0.4, 3.0, 1.2, 0.1)
+    with p3:
+        pre_near_pct = st.slider("PDH/PDL किंवा ORB जवळील अंतर (%)", 0.1, 1.5, 0.45, 0.05)
+    with p4:
+        pre_min_rsi = st.slider("5m RSI थ्रेशोल्ड", 50.0, 65.0, 52.0, 1.0)
+
+    opt_c1, opt_c2 = st.columns(2)
+    with opt_c1:
+        enable_pre_momentum = st.checkbox("⚡ Pre-Momentum स्टॉक्स शोधा (रेंज संकोच + व्हॉल्यूम + की-लेव्हल जवळ)", value=True)
+        require_vwap_ema = st.checkbox("📊 VWAP व 9/20 Intraday EMA वर/खाली टिकून राहण्याची अट लागू करा", value=True)
+    with opt_c2:
+        enable_1d_5m_confirm = st.checkbox("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स दाखवा (ऐच्छिक)", value=False)
+        require_orb_or_pdhl_vol = st.checkbox("🎯 Previous Day High/Low किंवा 9:15–9:20 ORB जवळ व्हॉल्यूम आवश्यक ठेवा", value=True)
 
     bg_col1, bg_col2 = st.columns([2, 1])
     with bg_col1:
@@ -893,6 +1098,14 @@ with tab_fno:
                 tg_chat_id=cur_st.get("telegram_chat_id", "").strip(),
                 ntfy_topic=cur_st.get("ntfy_topic", "").strip(),
                 min_vol_mult=min_vol_mult,
+                enable_1d_5m_confirm=enable_1d_5m_confirm,
+                enable_pre_momentum=enable_pre_momentum,
+                pre_vol_mult=pre_vol_mult,
+                pre_squeeze_pct=pre_squeeze_pct,
+                pre_near_pct=pre_near_pct,
+                pre_min_rsi=pre_min_rsi,
+                require_vwap_ema=require_vwap_ema,
+                require_orb_or_pdhl_vol=require_orb_or_pdhl_vol,
             )
             if cnt > 0:
                 st.success(f"📲 {cnt} नवीन अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
@@ -915,6 +1128,7 @@ with tab_fno:
             st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
         else:
             fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+            pre_mom_list = []
             matches = []
             bullish_15_to_5 = []
             bearish_15_to_5 = []
@@ -929,14 +1143,48 @@ with tab_fno:
                     df_5m = get_candles(fyers, fyers_symbol, "5", 7)
                     df_15m = get_candles(fyers, fyers_symbol, "15", 7)
 
-                    if not df_d.empty and not df_5m.empty:
+                    tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+
+                    if enable_pre_momentum and not df_5m.empty:
+                        p_hit = detect_pre_momentum_5m(
+                            df_5m=df_5m,
+                            df_daily=df_d,
+                            vol_mult=pre_vol_mult,
+                            squeeze_pct=pre_squeeze_pct,
+                            near_level_pct=pre_near_pct,
+                            min_rsi_5m=pre_min_rsi,
+                            require_vwap_ema=require_vwap_ema,
+                            require_orb_or_pdhl_vol=require_orb_or_pdhl_vol,
+                        )
+                        if p_hit:
+                            p_is_bull = p_hit["Signal"].startswith("🟢")
+                            allow_p = (
+                                bias_filter == "दोन्ही (Bullish & Bearish)"
+                                or (bias_filter == "फक्त Bullish" and p_is_bull)
+                                or (bias_filter == "फक्त Bearish" and not p_is_bull)
+                            )
+                            if allow_p:
+                                pre_mom_list.append({
+                                    "Signal": p_hit["Signal"],
+                                    "Stock": short_name,
+                                    "Sector": sector,
+                                    "Time": p_hit["Time"],
+                                    "LTP": p_hit["LTP"],
+                                    "VWAP": p_hit["VWAP"],
+                                    "5m_Vol_x": p_hit["5m_Vol_x"],
+                                    "Range_%": p_hit["Range_%"],
+                                    "RSI_5m": p_hit["RSI_5m"],
+                                    "Setup": p_hit["Setup"],
+                                    "Chart": tv_url,
+                                })
+
+                    if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                         bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                         if bias:
                             is_bull = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bullish") and bias == "Bullish"
                             is_bear = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bearish") and bias == "Bearish"
                             if is_bull or is_bear:
                                 sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
-                                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
 
                                 confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=is_full_day)
                                 if confirmed:
@@ -973,51 +1221,63 @@ with tab_fno:
 
             status_text.text("स्कॅनिंग पूर्ण झाले.")
 
-            st.subheader("⏱️ इंट्रा-डे: पहिल्या 15m कॅन्डल क्लोज नंतर पुढच्या 5m कॅन्डल क्लोज झालेले स्टॉक्स")
-            col_b, col_s = st.columns(2)
-
-            with col_b:
-                st.markdown("### 🟢 Bullish स्टॉक्सची यादी")
-                if bullish_15_to_5:
-                    st.success(f"एकूण {len(bullish_15_to_5)} Bullish स्टॉक्स")
+            if enable_pre_momentum:
+                st.subheader("⚡ मोठी मूव्ह होण्याआधीचे Pre-Momentum स्टॉक्स (VWAP/EMA + Squeeze + PDH/PDL/ORB Vol)")
+                if pre_mom_list:
+                    st.success(f"🔥 संभाव्य मोमेंटमपूर्वीचे {len(pre_mom_list)} स्टॉक्स सापडले!")
                     st.dataframe(
-                        pd.DataFrame(bullish_15_to_5),
+                        pd.DataFrame(pre_mom_list),
                         column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                         use_container_width=True,
                         hide_index=True
                     )
                 else:
-                    st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
+                    st.info("सध्याच्या Pre-Momentum निकषांनुसार कोणताही स्टॉक आढळला नाही.")
+                st.divider()
 
-            with col_s:
-                st.markdown("### 🔴 Bearish स्टॉक्सची यादी")
-                if bearish_15_to_5:
-                    st.error(f"एकूण {len(bearish_15_to_5)} Bearish स्टॉक्स")
+            if enable_1d_5m_confirm:
+                st.subheader("⏱️ इंट्रा-डे: पहिल्या 15m कॅन्डल क्लोज नंतर पुढच्या 5m कॅन्डल क्लोज झालेले स्टॉक्स")
+                col_b, col_s = st.columns(2)
+
+                with col_b:
+                    st.markdown("### 🟢 Bullish स्टॉक्सची यादी")
+                    if bullish_15_to_5:
+                        st.success(f"एकूण {len(bullish_15_to_5)} Bullish स्टॉक्स")
+                        st.dataframe(
+                            pd.DataFrame(bullish_15_to_5),
+                            column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
+
+                with col_s:
+                    st.markdown("### 🔴 Bearish स्टॉक्सची यादी")
+                    if bearish_15_to_5:
+                        st.error(f"एकूण {len(bearish_15_to_5)} Bearish स्टॉक्स")
+                        st.dataframe(
+                            pd.DataFrame(bearish_15_to_5),
+                            column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
+
+                st.divider()
+                st.subheader("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
+                if matches:
+                    st.success(f"🎉 एकूण {len(matches)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
                     st.dataframe(
-                        pd.DataFrame(bearish_15_to_5),
+                        pd.DataFrame(matches),
                         column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                         use_container_width=True,
                         hide_index=True
                     )
                 else:
-                    st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
+                    st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
 
-            st.divider()
-            st.subheader("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
-            if matches:
-                st.success(f"🎉 एकूण {len(matches)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
-                st.dataframe(
-                    pd.DataFrame(matches),
-                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
-
-# ==============================================================================
-# TAB 3: NIFTY 500 EXACT SCREENER (5-RULE TECHNICAL SETUP)
-# ==============================================================================
 with tab_n500:
     st.subheader("🎯 Nifty 500 Exact Stock Screener")
     st.caption(
@@ -1118,9 +1378,6 @@ with tab_n500:
             else:
                 st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
 
-# ==============================================================================
-# TAB 4 (LAST): NEWS TAB (MONDAY TO SUNDAY STOCK MARKET UPDATES - ENGLISH ONLY)
-# ==============================================================================
 with tab_news:
     st.subheader("📰 Monday to Sunday Stock Market News Updates (English)")
     st.markdown("या टॅबमध्ये **सोमवार ते रविवार (संपूर्ण ७ दिवसांच्या)** स्टॉक मार्केट आणि F&O स्टॉक्सच्या ताज्या बातम्या English मध्ये तपासल्या जातात.")
