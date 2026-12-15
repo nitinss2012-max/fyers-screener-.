@@ -35,7 +35,91 @@ BEARISH_WORDS = [
     "ban", "suspend", "dispute", "tax demand", "show cause"
 ]
 
+HIGH_IMPACT_KEYWORDS = {
+    "order win / contract": (["order", "wins", "won", "bagged", "contract", "mou", "partnership", "deal", "awarded"], 3),
+    "earnings / results": (["q1", "q2", "q3", "q4", "profit", "revenue", "ebitda", "results", "earnings", "margin", "guidance"], 3),
+    "regulatory / usfda / sebi": (["usfda", "sebi", "rbi", "approval", "approved", "clearance", "penalty", "fine", "notice", "raid", "probe", "ban", "show cause"], 4),
+    "corporate action / m&a": (["dividend", "bonus", "buyback", "split", "acquisition", "acquire", "merger", "demerger", "stake buy", "fund raise", "qip"], 3),
+    "brokerage rating / target": (["upgrade", "downgrade", "target raised", "target cut", "outperform", "buy rating", "sell rating", "overweight", "underweight"], 2),
+    "management / governance": (["resign", "resignation", "ceo", "cfo", "md", "appointed", "fraud", "default", "fire"], 3),
+}
+
 BLOCKED_SOURCES = ["upstox", "groww", "angelone", "5paisa", "zerodha", "icicidirect", "hdfcsec"]
+
+SECTORIAL_INDICES_CONFIG = [
+    {
+        "name": "Nifty Bank",
+        "symbol": "NSE:NIFTYBANK-INDEX",
+        "keywords": ["bank", "banking"],
+        "leaders": ["HDFCBANK", "ICICIBANK", "SBIN", "AXISBANK", "KOTAKBANK", "INDUSINDBK", "BANKBARODA", "PNB", "FEDERALBNK", "IDFCFIRSTB", "AUBANK", "CANBK"],
+    },
+    {
+        "name": "Nifty IT",
+        "symbol": "NSE:NIFTYIT-INDEX",
+        "keywords": ["it", "software", "technology"],
+        "leaders": ["TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "LTIM", "MPHASIS", "PERSISTENT", "COFORGE", "LTTS"],
+    },
+    {
+        "name": "Nifty Auto",
+        "symbol": "NSE:NIFTYAUTO-INDEX",
+        "keywords": ["auto", "automobile"],
+        "leaders": ["M&M", "MARUTI", "TATAMOTORS", "BAJAJ-AUTO", "EICHERMOT", "TVSMOTOR", "HEROMOTOCO", "ASHOKLEY", "BHARATFORG", "MOTHERSON", "BALKRISIND"],
+    },
+    {
+        "name": "Nifty Pharma",
+        "symbol": "NSE:NIFTYPHARMA-INDEX",
+        "keywords": ["pharma", "healthcare", "health"],
+        "leaders": ["SUNPHARMA", "CIPLA", "DRREDDY", "DIVISLAB", "LUPIN", "AUROPHARMA", "TORNTPHARM", "ALKEM", "ZYDUSLIFE", "BIOCON", "GLENMARK"],
+    },
+    {
+        "name": "Nifty Metal",
+        "symbol": "NSE:NIFTYMETAL-INDEX",
+        "keywords": ["metal", "mining", "steel"],
+        "leaders": ["TATASTEEL", "HINDALCO", "JSWSTEEL", "VEDL", "JINDALSTEL", "NMDC", "SAIL", "NATIONALUM", "HINDCOPPER", "HINDZINC"],
+    },
+    {
+        "name": "Nifty FMCG",
+        "symbol": "NSE:NIFTYFMCG-INDEX",
+        "keywords": ["fmcg", "consumer", "staples"],
+        "leaders": ["ITC", "HINDUNILVR", "NESTLEIND", "BRITANNIA", "TATACONSUM", "GODREJCP", "DABUR", "MARICO", "COLPAL", "VBL", "UBL", "RADICO"],
+    },
+    {
+        "name": "Nifty Energy",
+        "symbol": "NSE:NIFTYENERGY-INDEX",
+        "keywords": ["energy", "oil", "gas", "power"],
+        "leaders": ["RELIANCE", "NTPC", "ONGC", "POWERGRID", "BPCL", "IOC", "GAIL", "TATAPOWER", "ADANIPOWER", "ADANIGREEN", "COALINDIA"],
+    },
+    {
+        "name": "Nifty Realty",
+        "symbol": "NSE:NIFTYREALTY-INDEX",
+        "keywords": ["realty", "real estate", "construction"],
+        "leaders": ["DLF", "MACROTECH", "GODREJPROP", "OBEROIRLTY", "PRESTIGE", "PHOENIXLTD", "BRIGADE", "SOBHA"],
+    },
+    {
+        "name": "Nifty Fin Service",
+        "symbol": "NSE:FINNIFTY-INDEX",
+        "keywords": ["financial", "finance", "nbfc", "insurance"],
+        "leaders": ["HDFCBANK", "ICICIBANK", "BAJFINANCE", "BAJAJFINSV", "SBIN", "SHRIRAMFIN", "CHOLAFIN", "JIOFIN", "MUTHOOTFIN", "SBILIFE", "HDFCLIFE", "PFC", "RECLTD"],
+    },
+    {
+        "name": "Nifty PSU Bank",
+        "symbol": "NSE:NIFTYPSUBANK-INDEX",
+        "keywords": ["psu bank"],
+        "leaders": ["SBIN", "BANKBARODA", "PNB", "CANBK", "UNIONBANK", "INDIANB", "IOB", "BANKINDIA"],
+    },
+    {
+        "name": "Nifty Infra",
+        "symbol": "NSE:NIFTYINFRA-INDEX",
+        "keywords": ["infra", "infrastructure", "capital goods", "cement"],
+        "leaders": ["LT", "BHARTIARTL", "ULTRACEMCO", "GRASIM", "ADANIPORTS", "SIEMENS", "ABB", "BEL", "HAL", "CUMMINSIND", "AMBUJACEM"],
+    },
+    {
+        "name": "Nifty Media",
+        "symbol": "NSE:NIFTYMEDIA-INDEX",
+        "keywords": ["media", "entertainment"],
+        "leaders": ["ZEEL", "SUNTV", "PVRINOX", "NETWORK18", "NAZARA", "SAREGAMA"],
+    },
+]
 
 
 def load_store():
@@ -195,6 +279,75 @@ def classify_headline_sentiment(headline):
     return "⚪ Neutral", 0
 
 
+def evaluate_next_day_news_impact(news_items):
+    """
+    प्रत्येक दिवशी आलेल्या बातम्यांमधून पुढच्या ट्रेडिंग दिवसावर कोणत्या स्टॉकवर
+    सर्वाधिक परिणाम (Gap-Up / Gap-Down / High Volatility) होऊ शकतो त्याचा Impact Score मोजतो:
+    - ताज्या (आजच्या / मागील २४ तासांतील) बातम्यांना जास्त वजन
+    - Order Win, Results, USFDA/SEBI, Dividend/Buyback, Upgrade/Downgrade यांसारखे ट्रिगर्स ओळखतो
+    """
+    if not news_items:
+        return 0, "Neutral", "General News", "Low"
+
+    now_ist = datetime.now(IST)
+    total_score = 0.0
+    bull_pts = 0
+    bear_pts = 0
+    matched_catalysts = set()
+
+    for idx_n, item in enumerate(news_items[:6]):
+        title_low = item["title"].lower()
+        sent = item["sentiment"]
+        if "Bullish" in sent:
+            bull_pts += 2
+        elif "Bearish" in sent:
+            bear_pts += 2
+
+        cat_score = 1
+        for cat_label, (kw_list, weight) in HIGH_IMPACT_KEYWORDS.items():
+            if any(k in title_low for k in kw_list):
+                matched_catalysts.add(cat_label)
+                cat_score += weight
+
+        # आजच्या किंवा २४ तासांच्या आतील ताज्या बातमीला दुप्पट प्राधान्य (पुढच्या दिवसावर थेट परिणामासाठी)
+        recency_mult = 1.0
+        dt_obj = item.get("dt_obj")
+        if dt_obj is not None:
+            age_hours = (now_ist - dt_obj).total_seconds() / 3600.0
+            if age_hours <= 18:
+                recency_mult = 2.2
+            elif age_hours <= 36:
+                recency_mult = 1.6
+            elif age_hours <= 72:
+                recency_mult = 1.1
+            else:
+                recency_mult = 0.7
+
+        if idx_n == 0:
+            total_score += cat_score * recency_mult * 1.5
+        else:
+            total_score += cat_score * recency_mult * 0.6
+
+    if bull_pts > bear_pts:
+        expected_move = "🟢 Gap-Up / Bullish Focus"
+    elif bear_pts > bull_pts:
+        expected_move = "🔴 Gap-Down / Bearish Focus"
+    else:
+        expected_move = "🟡 High Volatility / Watch"
+
+    if total_score >= 12:
+        impact_level = "🔥 Very High Impact"
+    elif total_score >= 7:
+        impact_level = "⚡ High Impact"
+    elif total_score >= 4:
+        impact_level = "📌 Moderate Impact"
+    else:
+        impact_level = "⚪ Low"
+
+    catalyst_str = ", ".join(sorted(matched_catalysts)) if matched_catalysts else "Market / Sector Update"
+    return round(total_score, 1), expected_move, catalyst_str, impact_level
+
+
 def build_readable_link(clean_title, source_name, rss_link):
     search_q = urllib.parse.quote(f"{clean_title} {source_name}")
     english_article_url = f"https://www.google.com/search?q={search_q}&tbm=nws"
@@ -231,11 +384,13 @@ def fetch_stock_news(symbol_name, days_window=7):
                     continue
 
                 pub_ist_str = pub_raw
+                dt_pub_parsed = None
                 if pub_raw:
                     try:
                         dt_pub = parsedate_to_datetime(pub_raw).astimezone(IST)
                         if dt_pub < cutoff_dt:
                             continue
+                        dt_pub_parsed = dt_pub
                         pub_ist_str = dt_pub.strftime("%a, %d-%b %I:%M %p")
                     except Exception:
                         pass
@@ -248,6 +403,7 @@ def fetch_stock_news(symbol_name, days_window=7):
                     "source": source_name,
                     "link": rss_link,
                     "published": pub_ist_str,
+                    "dt_obj": dt_pub_parsed,
                     "sentiment": sentiment_label,
                     "eng_link": eng_link,
                     "check": combined_check,
@@ -355,10 +511,6 @@ def get_candles(fyers, symbol, resolution, days_back):
 
 
 def get_closed_5m_df(df_5m):
-    """
-    चालू (अपूर्ण/running) 5m कॅन्डल वगळून फक्त पूर्ण बंद झालेल्या (closed) 5m कॅन्डल्स देतो.
-    त्यामुळे दर ५ मिनिटांनी अर्धवट कॅन्डलवर येणारे फॉल्स पॅटर्न थांबतात.
-    """
     if df_5m is None or df_5m.empty or len(df_5m) < 3:
         return pd.DataFrame()
     now_ist = datetime.now(IST)
@@ -380,12 +532,6 @@ def compute_rsi(series, period=14):
 
 
 def detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=None):
-    """
-    सुधारित आणि स्ट्रिक्ट Candlestick Pattern ओळख (फॉल्स पॅटर्न टाळण्यासाठी):
-    - किमान कॅन्डल रेंज तपासून छोट्या noise कॅन्डल्स वगळतो.
-    - Engulfing मध्ये पूर्ण बॉडी Engulfing तपासतो.
-    - Hammer / Shooting Star मध्ये बॉडी खूप लहान आणि विक किमान 2.2x व टोकाला क्लोज तपासतो.
-    """
     o0, h0, l0, cl0 = float(c_prev["open"]), float(c_prev["high"]), float(c_prev["low"]), float(c_prev["close"])
     o1, h1, l1, cl1 = float(c_cur["open"]), float(c_cur["high"]), float(c_cur["low"]), float(c_cur["close"])
 
@@ -401,9 +547,8 @@ def detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=None):
     upper_wick = h1 - max(o1, cl1)
     lower_wick = min(o1, cl1) - l1
     body_ratio = body / total_range
-    close_pos = (cl1 - l1) / total_range  # 1.0 = High वर क्लोज, 0.0 = Low वर क्लोज
+    close_pos = (cl1 - l1) / total_range
 
-    # Bullish Patterns
     if (
         (cl0 < o0)
         and (cl1 > o1)
@@ -425,7 +570,6 @@ def detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=None):
     if (cl1 > o1) and (body_ratio >= 0.78) and (close_pos >= 0.85):
         return "Bullish", "Bullish Marubozu"
 
-    # Bearish Patterns
     if (
         (cl0 > o0)
         and (cl1 < o1)
@@ -459,12 +603,6 @@ def detect_index_level_events(
     tol_pct=0.12,
     round_step=100,
 ):
-    """
-    निफ्टी, बँकनिफ्टी आणि सेन्सेक्ससाठी:
-    १) फक्त पूर्ण बंद झालेल्या (Closed) 5m कॅन्डलवर तपासणी करतो (अर्धवट कॅन्डलचे फॉल्स अलर्ट बंद).
-    २) मागील दिवसांचे Open, High, Low, Close लेव्हल्स + Major Levels (Pivot, R1/S1, OI S&R, Round Levels).
-    ३) लेव्हल ब्रेकआऊट/ब्रेकडाऊन किंवा लेव्हलजवळील अचूक कॅन्डलस्टिक पॅटर्नवर अलर्ट देतो.
-    """
     df_d = get_candles(fyers, index_symbol, "D", 20)
     df_5m_raw = get_candles(fyers, index_symbol, "5", 5)
     df_5m = get_closed_5m_df(df_5m_raw)
@@ -590,7 +728,6 @@ def detect_index_level_events(
 
 
 def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
-    """Fetch Option Chain from Fyers and calculate Support & Resistance via Change in OI."""
     try:
         res = fyers.optionchain(data={"symbol": index_symbol, "strikecount": strike_count, "timestamp": ""})
         if res.get("s") != "ok" or "data" not in res:
@@ -692,12 +829,200 @@ def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
         return None, str(e)
 
 
+def analyze_sectorial_institutional_flow(fyers, sector_cfg, universe_list):
+    sec_name = sector_cfg["name"]
+    sec_sym = sector_cfg["symbol"]
+
+    df_d = get_candles(fyers, sec_sym, "D", 15)
+    df_15m = get_candles(fyers, sec_sym, "15", 5)
+    df_5m = get_candles(fyers, sec_sym, "5", 5)
+
+    if df_15m.empty or df_5m.empty:
+        return None
+
+    last_date = df_5m["datetime"].dt.date.iloc[-1]
+    day_15m = df_15m[df_15m["datetime"].dt.date == last_date].reset_index(drop=True)
+    day_5m = df_5m[df_5m["datetime"].dt.date == last_date].reset_index(drop=True)
+
+    if day_15m.empty or day_5m.empty:
+        return None
+
+    prev_close = None
+    if not df_d.empty:
+        prev_d = df_d[df_d["datetime"].dt.date < last_date]
+        if not prev_d.empty:
+            prev_close = float(prev_d["close"].iloc[-1])
+    if prev_close is None or prev_close <= 0:
+        prev_close = float(day_15m["open"].iloc[0])
+
+    first_15 = day_15m.iloc[0]
+    f15_high = float(first_15["high"])
+    f15_low = float(first_15["low"])
+    f15_close = float(first_15["close"])
+
+    cur_spot = float(day_5m["close"].iloc[-1])
+    day_high = float(day_5m["high"].max())
+    day_low = float(day_5m["low"].min())
+    day_range = day_high - day_low
+
+    post_15m_pct = ((cur_spot - f15_close) / f15_close) * 100.0 if f15_close > 0 else 0.0
+    overall_chg_pct = ((cur_spot - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+
+    after_930_5m = day_5m[day_5m["datetime"].dt.strftime("%H:%M") >= "09:30"]
+    total_post_bars = max(len(after_930_5m), 1)
+    above_15h_bars = int((after_930_5m["close"] > f15_high).sum()) if not after_930_5m.empty else 0
+    below_15l_bars = int((after_930_5m["close"] < f15_low).sum()) if not after_930_5m.empty else 0
+
+    close_pos_in_day = ((cur_spot - day_low) / day_range) if day_range > 0 else 0.5
+
+    reasons = []
+    if cur_spot > f15_high and post_15m_pct > 0:
+        flow_direction = "🟢 Heavy Buying (Inflow)"
+        sustained_ratio = (above_15h_bars / total_post_bars) * 100.0
+        flow_score = (post_15m_pct * 25.0) + (max(overall_chg_pct, 0) * 15.0) + (sustained_ratio * 0.35) + (close_pos_in_day * 20.0)
+        reasons.append(f"15m High ({round(f15_high, 1)}) ब्रेकआउट")
+        reasons.append(f"9:30 नंतर +{round(post_15m_pct, 2)}%")
+        reasons.append(f"{above_15h_bars}/{total_post_bars} कॅन्डल्स वर टिकल्या")
+    elif cur_spot < f15_low and post_15m_pct < 0:
+        flow_direction = "🔴 Heavy Selling (Outflow)"
+        sustained_ratio = (below_15l_bars / total_post_bars) * 100.0
+        flow_score = (abs(post_15m_pct) * 25.0) + (abs(min(overall_chg_pct, 0)) * 15.0) + (sustained_ratio * 0.35) + ((1.0 - close_pos_in_day) * 20.0)
+        reasons.append(f"15m Low ({round(f15_low, 1)}) ब्रेकडाऊन")
+        reasons.append(f"9:30 नंतर {round(post_15m_pct, 2)}%")
+        reasons.append(f"{below_15l_bars}/{total_post_bars} कॅन्डल्स खाली टिकल्या")
+    else:
+        flow_direction = "🟡 Sideways / Mixed"
+        flow_score = abs(post_15m_pct) * 10.0
+        reasons.append("पहिल्या 15m रेंजमध्येच व्यवहार")
+
+    return {
+        "Sector": sec_name,
+        "Symbol": sec_sym,
+        "Flow_Status": flow_direction,
+        "Money_Flow_Score": round(flow_score, 1),
+        "Spot": round(cur_spot, 2),
+        "Day_Chg_%": round(overall_chg_pct, 2),
+        "Post_930_Chg_%": round(post_15m_pct, 2),
+        "First_15m_High": round(f15_high, 2),
+        "First_15m_Low": round(f15_low, 2),
+        "Detail": " | ".join(reasons),
+        "leaders": sector_cfg["leaders"],
+        "keywords": sector_cfg["keywords"],
+    }
+
+
+def scan_strong_stocks_in_sector(fyers, sector_info, universe_list, flow_bias="Bullish"):
+    leader_set = set(sector_info.get("leaders", []))
+    keywords = [k.lower() for k in sector_info.get("keywords", [])]
+
+    candidate_stocks = []
+    seen = set()
+    for f_sym, sname, sec, src_tag in universe_list:
+        if sname in seen:
+            continue
+        sec_low = str(sec).lower()
+        if (sname in leader_set) or any(kw in sec_low for kw in keywords):
+            seen.add(sname)
+            candidate_stocks.append((f_sym, sname, sec, src_tag))
+
+    for l_sym in sector_info.get("leaders", []):
+        if l_sym not in seen:
+            seen.add(l_sym)
+            candidate_stocks.append((f"NSE:{l_sym}-EQ", l_sym, sector_info["Sector"], "Sector Leader"))
+
+    strong_rows = []
+    for f_sym, sname, sec, src_tag in candidate_stocks:
+        try:
+            df_d = get_candles(fyers, f_sym, "D", 30)
+            df_15m = get_candles(fyers, f_sym, "15", 5)
+            df_5m = get_candles(fyers, f_sym, "5", 5)
+            if df_d.empty or df_15m.empty or df_5m.empty:
+                continue
+
+            last_date = df_5m["datetime"].dt.date.iloc[-1]
+            day_15m = df_15m[df_15m["datetime"].dt.date == last_date].reset_index(drop=True)
+            day_5m = df_5m[df_5m["datetime"].dt.date == last_date].reset_index(drop=True)
+            if day_15m.empty or day_5m.empty:
+                continue
+
+            prev_d = df_d[df_d["datetime"].dt.date < last_date]
+            if prev_d.empty:
+                continue
+
+            prev_close = float(prev_d["close"].iloc[-1])
+            avg_daily_vol = float(prev_d["volume"].tail(20).mean())
+            if prev_close <= 0:
+                continue
+
+            f15_high = float(day_15m["high"].iloc[0])
+            f15_low = float(day_15m["low"].iloc[0])
+            f15_close = float(day_15m["close"].iloc[0])
+
+            ltp = float(day_5m["close"].iloc[-1])
+            day_high = float(day_5m["high"].max())
+            day_low = float(day_5m["low"].min())
+            day_range = day_high - day_low
+
+            tp = (day_5m["high"] + day_5m["low"] + day_5m["close"]) / 3.0
+            cum_vol = day_5m["volume"].sum()
+            vwap_val = float((tp * day_5m["volume"]).sum() / cum_vol) if cum_vol > 0 else ltp
+
+            bars_elapsed = max(len(day_5m), 1)
+            day_fraction = min(max(bars_elapsed / 75.0, 0.15), 1.0)
+            expected_vol = avg_daily_vol * day_fraction
+            vol_pace_x = round(float(cum_vol) / expected_vol, 2) if expected_vol > 0 else 1.0
+
+            post_15_chg_pct = ((ltp - f15_close) / f15_close) * 100.0 if f15_close > 0 else 0.0
+            day_chg_pct = ((ltp - prev_close) / prev_close) * 100.0
+            turnover_cr = round((ltp * float(cum_vol)) / 1_00_00_000, 2)
+            close_pos = ((ltp - day_low) / day_range) if day_range > 0 else 0.5
+
+            tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(sname)}"
+
+            if flow_bias == "Bullish":
+                if day_chg_pct >= 0.8 and ltp > f15_high and ltp >= vwap_val and close_pos >= 0.60:
+                    strength_score = round((day_chg_pct * 12.0) + (post_15_chg_pct * 15.0) + (vol_pace_x * 18.0) + (close_pos * 20.0), 1)
+                    strong_rows.append({
+                        "Strength_Score": strength_score,
+                        "Stock": sname,
+                        "Group": src_tag,
+                        "LTP": round(ltp, 2),
+                        "Day_Chg_%": round(day_chg_pct, 2),
+                        "Post_930_%": round(post_15_chg_pct, 2),
+                        "15m_High": round(f15_high, 2),
+                        "VWAP": round(vwap_val, 2),
+                        "Vol_Pace_x": vol_pace_x,
+                        "Turnover_Cr": turnover_cr,
+                        "Setup": f"Above 15m High & VWAP | Vol {vol_pace_x}x",
+                        "Chart": tv_url,
+                    })
+            else:
+                if day_chg_pct <= -0.8 and ltp < f15_low and ltp <= vwap_val and close_pos <= 0.40:
+                    strength_score = round((abs(day_chg_pct) * 12.0) + (abs(post_15_chg_pct) * 15.0) + (vol_pace_x * 18.0) + ((1.0 - close_pos) * 20.0), 1)
+                    strong_rows.append({
+                        "Strength_Score": strength_score,
+                        "Stock": sname,
+                        "Group": src_tag,
+                        "LTP": round(ltp, 2),
+                        "Day_Chg_%": round(day_chg_pct, 2),
+                        "Post_930_%": round(post_15_chg_pct, 2),
+                        "15m_Low": round(f15_low, 2),
+                        "VWAP": round(vwap_val, 2),
+                        "Vol_Pace_x": vol_pace_x,
+                        "Turnover_Cr": turnover_cr,
+                        "Setup": f"Below 15m Low & VWAP | Vol {vol_pace_x}x",
+                        "Chart": tv_url,
+                    })
+        except Exception:
+            pass
+
+    if strong_rows:
+        df_s = pd.DataFrame(strong_rows).sort_values("Strength_Score", ascending=False).reset_index(drop=True)
+        return df_s
+    return pd.DataFrame()
+
+
 def detect_intraday_big_movers(df_daily, df_5m, min_move_pct=2.5, min_vol_ratio=1.1):
-    """
-    Mphasis (+4.15%) आणि Radico Khaitan (-4.53%) सारखे मोठे इंट्रा-डे मूव्हर्स पकडण्यासाठी:
-    - मागील दिवसाच्या Close पेक्षा आजची हालचाल >= min_move_pct% (Bullish किंवा Bearish)
-    - आजच्या दिवसाच्या High/Low जवळ होल्ड किंवा व्हॉल्यूम स्पाइक असल्यास त्वरित सिग्नल देतो.
-    """
     if df_daily is None or df_daily.empty or len(df_daily) < 22 or df_5m is None or df_5m.empty:
         return None
 
@@ -724,7 +1049,6 @@ def detect_intraday_big_movers(df_daily, df_5m, min_move_pct=2.5, min_vol_ratio=
     day_low = float(day_5m["low"].min())
     chg_pct = ((ltp - prev_close) / prev_close) * 100.0
 
-    # इंट्रा-डे वेळेनुसार अपेक्षित व्हॉल्यूम गुणोत्तर (दुपारी २ वाजता पूर्ण दिवसाचा १.३x व्हॉल्यूम नसला तरी चालेल)
     avg_daily_vol = float(prev_d["volume"].tail(20).mean())
     today_cum_vol = float(day_5m["volume"].sum())
     bars_elapsed = max(len(day_5m), 1)
@@ -1112,7 +1436,6 @@ def detect_pre_momentum_5m(
 
 
 def run_index_background_alerts(fyers, tg_token, tg_chat_id, ntfy_topic, state, sent_set):
-    """बॅकग्राउंड थ्रेडमधून इंडेक्स लेव्हल आणि पॅटर्न अलर्ट तपासतो."""
     indices_config = [
         ("NIFTY 50", "NSE:NIFTY50-INDEX", 100),
         ("BANKNIFTY", "NSE:NIFTYBANK-INDEX", 500),
@@ -1206,7 +1529,6 @@ def run_background_alert_cycle(
             tv_link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
             ltp = round(float(df_5m["close"].iloc[-1]), 2) if not df_5m.empty else 0.0
 
-            # 1) Intraday Big Movers (उदा. Mphasis +4%, Radico -4.5%)
             if enable_big_movers and not df_d.empty and not df_5m.empty:
                 bm_hit = detect_intraday_big_movers(df_d, df_5m, min_move_pct=big_mover_pct, min_vol_ratio=1.0)
                 if bm_hit:
@@ -1230,7 +1552,6 @@ def run_background_alert_cycle(
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
 
-            # 2) Pre-Momentum Setup (5m Closed Candle)
             if enable_pre_momentum and not df_5m.empty:
                 pre_hit = detect_pre_momentum_5m(
                     df_5m=df_5m,
@@ -1263,7 +1584,6 @@ def run_background_alert_cycle(
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
 
-            # 3) 1D Candlestick + 5m Confirmation
             if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                 bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                 if bias:
@@ -1292,7 +1612,6 @@ def run_background_alert_cycle(
                         if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                             new_count += 1
 
-            # 4) 5-Rule Technical Setup
             if enable_n500_5rule and not df_d.empty:
                 n_row = evaluate_nifty500_stock(
                     symbol=fyers_symbol,
@@ -1336,11 +1655,6 @@ def run_background_alert_cycle(
 
 
 def _server_background_worker(universe_snapshot):
-    """
-    ब्राउझर/मोबाईल स्क्रीन बंद असली तरी सर्व्हर प्रोसेस चालू असेपर्यंत
-    संपूर्ण मार्केट वेळेत (9:16 AM ते 3:30 PM IST) दर 5 मिनिटांनी ऑटो-स्कॅन करून
-    Telegram आणि ntfy मोबाईल पुश नोटिफिकेशन पाठवणारा स्वतंत्र बॅकग्राउंड थ्रेड.
-    """
     while True:
         try:
             now_ist = datetime.now(IST)
@@ -1493,10 +1807,12 @@ st.caption(
     f"🤖 Background Worker स्थिती: **{'सक्रिय (Screen Off मध्येही चालू)' if store.get('bg_worker_enabled', True) else 'बंद'}** | शेवटचा बॅकग्राउंड स्कॅन: **{last_bg_info}**"
 )
 
-tab_indices, tab_combined_screener, tab_news = st.tabs([
-    "📈 Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
-    "⚡🎯 Combined FnO + Nifty 500 Screener (Unique Stocks)",
-    "📰 Stock Market News (Mon–Sun)",
+# टॅब १: Nifty/BankNifty/Sensex | टॅब २: Sectorial Institutional Flow | टॅब ३: Combined Screener | टॅब ४: Next-Day High-Impact Stock News
+tab_indices, tab_sectorial_flow, tab_combined_screener, tab_news = st.tabs([
+    "1️⃣ Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
+    "2️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)",
+    "3️⃣ Combined FnO + Nifty 500 Screener (Unique Stocks)",
+    "4️⃣ Next-Day High-Impact Stock News (Mon–Sun)",
 ])
 
 # ==============================================================================
@@ -1634,10 +1950,126 @@ with tab_indices:
     render_indices_oi_dashboard()
 
 # ==============================================================================
-# TAB 2: COMBINED FnO + NIFTY 500 SCREENER (DEDUPLICATED)
+# TAB 2: SECTORIAL INSTITUTIONAL FLOW (POST-15M STRONG SECTORS & STOCKS)
+# ==============================================================================
+with tab_sectorial_flow:
+    st.subheader("🏦 टॅब २: Sectorial Institutional Money Flow (पहिल्या १५ मिनिटांनंतरचे Strong Sectors व Stocks)")
+    st.caption(
+        "दररोज सकाळी ९:१५ ते ९:३० (पहिल्या १५ मिनिटांनंतर) ज्या सेक्टरियल इंडेक्समध्ये मोठे गुंतवणूकदार (Institutional Investors) "
+        "जास्त प्रमाणात पैसे टाकत आहेत किंवा विक्री करत आहेत ते सेक्टर रँकनुसार दाखवतो आणि त्या सेक्टर्समधील सर्वात Strong स्टॉक्स शोधतो."
+    )
+
+    sec_c1, sec_c2, sec_c3 = st.columns([2, 1, 1])
+    with sec_c1:
+        sec_flow_filter = st.selectbox(
+            "Institutional Flow दिशा निवडा",
+            ["दोन्ही (Bullish Inflow & Bearish Outflow)", "फक्त Bullish Inflow (पैसे टाकत असलेले)", "फक्त Bearish Outflow (विक्री असलेले)"],
+            key="sec_flow_dir"
+        )
+    with sec_c2:
+        top_n_sectors = st.slider("किती टॉप सेक्टर्सचे स्टॉक्स तपासायचे?", 1, 6, 3, 1, key="top_n_sec")
+    with sec_c3:
+        sec_auto_refresh = st.toggle("🔄 दर ५ मिनिटांनी सेक्टर फ्लो अपडेट करा", value=True, key="sec_auto_tog")
+
+    run_sec_scan = st.button("🚀 आताच Sectorial Money Flow व Strong Stocks स्कॅन करा", type="primary", use_container_width=True)
+
+    @st.fragment(run_every=300 if sec_auto_refresh else None)
+    def render_sectorial_flow_dashboard():
+        current_store = load_store()
+        active_token = current_store.get("access_token", "").strip()
+        active_cid = current_store.get("client_id", "").strip()
+
+        if not active_token or not active_cid:
+            st.warning("⚠️ Sectorial डेटा मिळवण्यासाठी कृपया वर जाऊन Fyers Access Token जनरेट करा.")
+            return
+
+        now_ist = datetime.now(IST)
+        if now_ist.weekday() < 5 and dt_time(9, 15) <= now_ist.time() < dt_time(9, 30):
+            st.info("⏳ सध्या पहिली १५ मिनिटांची (9:15–9:30 AM) कॅन्डल चालू आहे. ९:३० AM नंतर अचूक Institutional Flow दिसेल.")
+
+        fyers_sec = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+        sector_results = []
+
+        for s_cfg in SECTORIAL_INDICES_CONFIG:
+            res_s = analyze_sectorial_institutional_flow(fyers_sec, s_cfg, merged_unique_list)
+            if res_s:
+                if sec_flow_filter.startswith("फक्त Bullish") and not res_s["Flow_Status"].startswith("🟢"):
+                    continue
+                if sec_flow_filter.startswith("फक्त Bearish") and not res_s["Flow_Status"].startswith("🔴"):
+                    continue
+                sector_results.append(res_s)
+
+        if not sector_results:
+            st.info("सध्या निवडलेल्या निकषानुसार कोणताही सेक्टरियल इंडेक्स डेटा उपलब्ध नाही.")
+            return
+
+        sector_results.sort(key=lambda x: x["Money_Flow_Score"], reverse=True)
+        df_sectors = pd.DataFrame(sector_results)
+
+        st.markdown("### 📊 सेक्टरियल इंडेक्स रँकिंग (9:30 AM नंतरचा Institutional Money Flow)")
+        top_3_cards = sector_results[:3]
+        card_cols = st.columns(len(top_3_cards))
+        for idx_c, s_item in enumerate(top_3_cards):
+            with card_cols[idx_c]:
+                st.metric(
+                    label=f"#{idx_c + 1} {s_item['Sector']}",
+                    value=f"{s_item['Spot']:,.2f} ({s_item['Day_Chg_%']:+}%)",
+                    delta=f"Post-9:30: {s_item['Post_930_Chg_%']:+}% | Score: {s_item['Money_Flow_Score']}"
+                )
+                if s_item["Flow_Status"].startswith("🟢"):
+                    st.success(f"{s_item['Flow_Status']} — {s_item['Detail']}")
+                elif s_item["Flow_Status"].startswith("🔴"):
+                    st.error(f"{s_item['Flow_Status']} — {s_item['Detail']}")
+                else:
+                    st.info(f"{s_item['Flow_Status']} — {s_item['Detail']}")
+
+        display_cols = [
+            "Sector", "Flow_Status", "Money_Flow_Score", "Spot", "Day_Chg_%",
+            "Post_930_Chg_%", "First_15m_High", "First_15m_Low", "Detail"
+        ]
+        st.dataframe(df_sectors[display_cols], use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.markdown(f"### 💪 टॉप {top_n_sectors} सेक्टर्समधील सर्वात Strong Stocks (15m Breakout + VWAP + High Volume Pace)")
+
+        active_top_sectors = [
+            s for s in sector_results if s["Flow_Status"].startswith(("🟢", "🔴"))
+        ][:top_n_sectors]
+
+        if not active_top_sectors:
+            active_top_sectors = sector_results[:top_n_sectors]
+
+        for s_item in active_top_sectors:
+            bias_dir = "Bearish" if s_item["Flow_Status"].startswith("🔴") else "Bullish"
+            badge = "🔴 Bearish Breakdown Stocks" if bias_dir == "Bearish" else "🟢 Bullish Breakout Stocks"
+            with st.expander(
+                f"{s_item['Flow_Status']} | {s_item['Sector']} (Day: {s_item['Day_Chg_%']:+}%, Post-9:30: {s_item['Post_930_Chg_%']:+}%) — {badge}",
+                expanded=True
+            ):
+                df_strong = scan_strong_stocks_in_sector(
+                    fyers=fyers_sec,
+                    sector_info=s_item,
+                    universe_list=merged_unique_list,
+                    flow_bias=bias_dir,
+                )
+                if not df_strong.empty:
+                    st.success(f"✅ {s_item['Sector']} मध्ये {len(df_strong)} Strong स्टॉक्स सापडले (पहिल्या १५ मिनिटांनंतर मजबूत हालचाल व व्हॉल्यूम):")
+                    st.dataframe(
+                        df_strong,
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info(f"सध्या {s_item['Sector']} मध्ये पहिल्या 15m High/Low व VWAP निकष पूर्ण करणारा स्टॉक आढळला नाही.")
+
+    render_sectorial_flow_dashboard()
+
+# ==============================================================================
+# TAB 3: COMBINED FnO + NIFTY 500 SCREENER (DEDUPLICATED)
 # ==============================================================================
 with tab_combined_screener:
-    st.subheader("⚡🎯 एकत्रित FnO + Nifty 500 Screener (डबल नावे वगळून)")
+    st.subheader("⚡🎯 टॅब ३: एकत्रित FnO + Nifty 500 Screener (डबल नावे वगळून)")
     st.caption("F&O आणि Nifty 500 मधील समान स्टॉक्सची नावे एकदाच घेऊन पॅरामीटर्समध्ये बसणारे स्टॉक्स (Big Movers + Pre-Momentum + 5-Rule + 1D/5m) शोधतो.")
 
     col1, col2, col3, col4 = st.columns(4)
@@ -1777,7 +2209,6 @@ with tab_combined_screener:
 
                     tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
 
-                    # 1) Intraday Big Movers
                     if enable_big_movers and not df_d.empty and not df_5m.empty:
                         bm_hit = detect_intraday_big_movers(df_d, df_5m, min_move_pct=big_mover_pct, min_vol_ratio=1.0)
                         if bm_hit:
@@ -1817,7 +2248,6 @@ with tab_combined_screener:
                                     if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"{bm_hit['Signal']}: {short_name} ({bm_hit['Chg_%']:+}%)", bm_hit["Setup"], a_row, sent_keys_set, alert_state):
                                         sent_alerts_now += 1
 
-                    # 2) Pre-Momentum Setup
                     if enable_pre_momentum and not df_5m.empty:
                         p_hit = detect_pre_momentum_5m(
                             df_5m=df_5m,
@@ -1868,7 +2298,6 @@ with tab_combined_screener:
                                     if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"{p_hit['Signal']}: {short_name} ₹{p_hit['LTP']}", p_hit["Setup"], a_row, sent_keys_set, alert_state):
                                         sent_alerts_now += 1
 
-                    # 3) 5-Rule Technical Setup
                     if enable_n500_5rule and not df_d.empty:
                         n_row = evaluate_nifty500_stock(
                             symbol=fyers_symbol,
@@ -1900,7 +2329,6 @@ with tab_combined_screener:
                                 if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"5-Rule Match: {short_name} ₹{n_row['Close']}", det_s, a_row, sent_keys_set, alert_state):
                                     sent_alerts_now += 1
 
-                    # 4) 1D Candlestick + 5m Confirmation
                     if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                         bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                         if bias:
@@ -2056,24 +2484,32 @@ with tab_combined_screener:
                 else:
                     st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
 
+# ==============================================================================
+# TAB 4: NEXT-DAY HIGH-IMPACT STOCK NEWS (MON–SUN)
+# ==============================================================================
 with tab_news:
-    st.subheader("📰 Monday to Sunday Stock Market News Updates (English)")
-    st.markdown("या टॅबमध्ये **सोमवार ते रविवार (संपूर्ण ७ दिवसांच्या)** स्टॉक मार्केट आणि F&O स्टॉक्सच्या ताज्या बातम्या English मध्ये तपासल्या जातात.")
+    st.subheader("📰 टॅब ४: Next-Day High-Impact Stock News (पुढच्या दिवसावर सर्वाधिक परिणाम करणारे स्टॉक्स)")
+    st.markdown(
+        "प्रत्येक दिवशी आलेल्या ताज्या बातम्यांचे (Order Win, Quarterly Results, USFDA/SEBI, Dividend/Buyback, Brokerage Upgrade/Downgrade) "
+        "विश्लेषण करून **पुढच्या ट्रेडिंग दिवशी ज्या स्टॉक्सवर सर्वात जास्त परिणाम (Gap-Up / Gap-Down / High Volatility)** दिसू शकतो ते स्टॉक्स Impact Score नुसार रँक करून दाखवते."
+    )
 
-    col_n1, col_n2 = st.columns([2, 1])
+    col_n1, col_n2, col_n3 = st.columns([2, 1, 1])
     with col_n1:
-        news_limit = st.slider("किती स्टॉक्सच्या सोमवार ते रविवार बातम्या तपासायच्या?", 20, len(merged_unique_list), min(60, len(merged_unique_list)), 10)
+        news_limit = st.slider("किती स्टॉक्सच्या बातम्या तपासायच्या?", 20, len(merged_unique_list), min(80, len(merged_unique_list)), 10)
     with col_n2:
-        sentiment_choice = st.selectbox("Sentiment Filter", ["All (Bullish, Bearish & Neutral)", "Bullish Only", "Bearish Only"])
+        sentiment_choice = st.selectbox("Next-Day Move Filter", ["All (Gap-Up, Gap-Down & Volatile)", "🟢 Gap-Up / Bullish Only", "🔴 Gap-Down / Bearish Only"])
+    with col_n3:
+        min_impact_choice = st.selectbox("किमान Impact पातळी", ["सर्व (All)", "⚡ High & Very High Only", "🔥 Very High Only"])
 
-    if st.button("📰 सोमवार ते रविवार स्टॉक मार्केट न्यूज स्कॅन करा", type="primary"):
+    if st.button("📰 पुढच्या दिवसाचे High-Impact News स्टॉक्स स्कॅन करा", type="primary"):
         all_news_hits = []
         progress_n = st.progress(0)
         status_n = st.empty()
 
         market_news = fetch_stock_news("Indian Stock Market Nifty Sensex", days_window=7)
         if market_news:
-            st.markdown("### 🌐 Broad Market Updates (Mon–Sun)")
+            st.markdown("### 🌐 Broad Market & Global Cues (Next-Day Impact)")
             for mn in market_news[:6]:
                 st.markdown(
                     f"- **{mn['sentiment']}** ({mn['published']} | *{mn['source']}*): **{mn['title']}** — [Read Full Article]({mn['eng_link']})"
@@ -2081,58 +2517,76 @@ with tab_news:
             st.divider()
 
         target_stocks = merged_unique_list[:news_limit]
-        for idx, (_, short_name, sector, _) in enumerate(target_stocks):
-            status_n.text(f"Fetching Mon–Sun news: {short_name} ({idx + 1}/{len(target_stocks)})")
+        for idx, (_, short_name, sector, src_tag) in enumerate(target_stocks):
+            status_n.text(f"Analyzing Next-Day News Impact: {short_name} ({idx + 1}/{len(target_stocks)})")
             news_items = fetch_stock_news(short_name, days_window=7)
             if news_items:
-                bull_cnt = sum(1 for n in news_items if "Bullish" in n["sentiment"])
-                bear_cnt = sum(1 for n in news_items if "Bearish" in n["sentiment"])
+                impact_score, expected_move, catalyst_str, impact_level = evaluate_next_day_news_impact(news_items)
 
-                if bull_cnt > bear_cnt:
-                    outlook = "🟢 Bullish"
-                elif bear_cnt > bull_cnt:
-                    outlook = "🔴 Bearish"
-                else:
-                    outlook = "⚪ Neutral / Mixed"
-
-                if sentiment_choice == "Bullish Only" and not outlook.startswith("🟢"):
+                if sentiment_choice.startswith("🟢") and not expected_move.startswith("🟢"):
                     progress_n.progress((idx + 1) / len(target_stocks))
                     continue
-                if sentiment_choice == "Bearish Only" and not outlook.startswith("🔴"):
+                if sentiment_choice.startswith("🔴") and not expected_move.startswith("🔴"):
+                    progress_n.progress((idx + 1) / len(target_stocks))
+                    continue
+                if min_impact_choice == "⚡ High & Very High Only" and impact_score < 7.0:
+                    progress_n.progress((idx + 1) / len(target_stocks))
+                    continue
+                if min_impact_choice == "🔥 Very High Only" and impact_score < 12.0:
                     progress_n.progress((idx + 1) / len(target_stocks))
                     continue
 
+                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
                 all_news_hits.append({
-                    "Sentiment": outlook,
+                    "Impact_Level": impact_level,
+                    "Impact_Score": impact_score,
+                    "Next_Day_Outlook": expected_move,
                     "Stock": short_name,
+                    "Group": src_tag,
                     "Sector": sector,
-                    "Source": news_items[0]["source"],
+                    "Key_Catalyst": catalyst_str,
                     "Published_IST": news_items[0]["published"],
+                    "Source": news_items[0]["source"],
                     "Top_Headline": news_items[0]["title"],
                     "Read_Article": news_items[0]["eng_link"],
-                    "All_News": news_items
+                    "Chart": tv_url,
+                    "All_News": news_items,
                 })
             progress_n.progress((idx + 1) / len(target_stocks))
 
-        status_n.text("सोमवार ते रविवार बातम्यांचे स्कॅनिंग पूर्ण झाले.")
+        status_n.text("पुढच्या दिवसाचे High-Impact News विश्लेषण पूर्ण झाले.")
         if all_news_hits:
-            st.success(f"📌 सोमवार ते रविवारच्या बातम्या असलेले {len(all_news_hits)} स्टॉक्स सापडले!")
+            all_news_hits.sort(key=lambda x: x["Impact_Score"], reverse=True)
+            st.success(f"🎯 पुढच्या ट्रेडिंग दिवशी बातमीचा जास्त परिणाम होऊ शकणारे {len(all_news_hits)} स्टॉक्स सापडले!")
+
+            top_watchlist = all_news_hits[:4]
+            w_cols = st.columns(len(top_watchlist))
+            for idx_w, w_item in enumerate(top_watchlist):
+                with w_cols[idx_w]:
+                    st.metric(
+                        label=f"#{idx_w + 1} {w_item['Stock']} ({w_item['Group']})",
+                        value=f"Score: {w_item['Impact_Score']}",
+                        delta=w_item["Next_Day_Outlook"]
+                    )
+                    st.caption(f"**{w_item['Impact_Level']}** | {w_item['Key_Catalyst']}")
+
             summary_df = pd.DataFrame(all_news_hits)[[
-                "Sentiment", "Stock", "Sector", "Source", "Published_IST",
-                "Top_Headline", "Read_Article"
+                "Impact_Level", "Impact_Score", "Next_Day_Outlook", "Stock", "Group",
+                "Key_Catalyst", "Published_IST", "Source", "Top_Headline", "Read_Article", "Chart"
             ]]
             st.dataframe(
                 summary_df,
                 column_config={
-                    "Read_Article": st.column_config.LinkColumn("Article Link", display_text="Read Full (EN)")
+                    "Read_Article": st.column_config.LinkColumn("Article Link", display_text="Read Full (EN)"),
+                    "Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart"),
                 },
                 use_container_width=True,
                 hide_index=True
             )
 
-            st.subheader("सविस्तर बातम्या (English)")
+            st.subheader("सविस्तर बातम्या (English) — Impact Score क्रमाने")
             for item in all_news_hits:
-                with st.expander(f"{item['Sentiment']} | {item['Stock']} ({item['Sector']})", expanded=False):
+                with st.expander(f"{item['Impact_Level']} ({item['Impact_Score']}) | {item['Next_Day_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=False):
                     for n in item["All_News"]:
                         line_md = (
                             f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
@@ -2140,4 +2594,4 @@ with tab_news:
                         )
                         st.markdown(line_md)
         else:
-            st.info("निवडलेल्या निकषांनुसार सोमवार ते रविवारच्या कालावधीतील बातम्या आढळल्या नाहीत.")
+            st.info("निवडलेल्या निकषांनुसार पुढच्या दिवसावर जास्त परिणाम करणारी बातमी आढळली नाही.")
