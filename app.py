@@ -121,6 +121,26 @@ SECTORIAL_INDICES_CONFIG = [
     },
 ]
 
+# Thread-safe shared scan state so UI never freezes or refreshes whole page during scans
+if "bg_manual_scan_state" not in st.session_state:
+    st.session_state["bg_manual_scan_state"] = {
+        "running": False,
+        "progress": 0.0,
+        "status": "",
+        "results": None,
+        "errors": [],
+        "sent_alerts": 0,
+    }
+
+if "news_scan_state" not in st.session_state:
+    st.session_state["news_scan_state"] = {
+        "running": False,
+        "progress": 0.0,
+        "status": "",
+        "hits": None,
+        "market_news": [],
+    }
+
 
 def load_store():
     data = {
@@ -280,12 +300,6 @@ def classify_headline_sentiment(headline):
 
 
 def evaluate_next_day_news_impact(news_items):
-    """
-    प्रत्येक दिवशी आलेल्या बातम्यांमधून पुढच्या ट्रेडिंग दिवसावर कोणत्या स्टॉकवर
-    सर्वाधिक परिणाम (Gap-Up / Gap-Down / High Volatility) होऊ शकतो त्याचा Impact Score मोजतो:
-    - ताज्या (आजच्या / मागील २४ तासांतील) बातम्यांना जास्त वजन
-    - Order Win, Results, USFDA/SEBI, Dividend/Buyback, Upgrade/Downgrade यांसारखे ट्रिगर्स ओळखतो
-    """
     if not news_items:
         return 0, "Neutral", "General News", "Low"
 
@@ -1030,15 +1044,6 @@ def detect_smart_money_intraday_pre_move(
     squeeze_pct=1.1,
     min_rsi_5m=52.0,
 ):
-    """
-    Intraday Smart Money Pre-Move Detector (सकाळी 9:15 ते 9:45 दरम्यान व इंट्राडेसाठी):
-    1. कालच्या Closing किंमतीच्या तुलनेत आज <= 1% (किंवा सेट केलेल्या मर्यादेत) ओपन झालेला असावा.
-    2. स्टॉकने आधीच मोठी रॅली/घसरण केलेली नसावी (<= max_already_moved_pct).
-    3. Smart Money Concept (SMC):
-       - Liquidity Sweep / Stop-Hunt किंवा Order Block / FVG (Fair Value Gap) जवळ Absorption
-       - Tight Range Consolidation (Accumulation / Distribution) + Volume Spike
-       - VWAP आणि 9/20 EMA चा सपोर्ट/रेझिस्टन्स घेऊन मोठ्या मूव्हसाठी सज्ज.
-    """
     if df_daily is None or df_daily.empty or len(df_daily) < 5 or df_5m is None or df_5m.empty or len(df_5m) < 15:
         return None
 
@@ -1085,10 +1090,8 @@ def detect_smart_money_intraday_pre_move(
     day_df["VWAP"] = (cum_pv / cum_vol).fillna(day_df["close"])
     vwap_now = float(day_df["VWAP"].iloc[-1])
     ema9_now = float(cur["EMA_9"])
-    ema20_now = float(cur["EMA_20"])
     rsi_now = float(cur["RSI_5m"])
 
-    # मागील ६-८ कॅन्डल्सचे व्हॉल्यूम व रेंज (आजच्या किंवा कालच्या शेवटच्या कॅन्डल्ससह)
     hist_window = df_calc.iloc[-10:-1]
     avg_vol = float(hist_window["volume"].mean()) if not hist_window.empty else 0.0
     cur_vol = float(cur["volume"])
@@ -1099,8 +1102,6 @@ def detect_smart_money_intraday_pre_move(
     cons_low = float(recent_bars["low"].min())
     cons_range_pct = ((cons_high - cons_low) / cons_low) * 100.0 if cons_low > 0 else 999.0
 
-    # Smart Money Concepts (SMC) चेक:
-    # 1. Bullish Liquidity Sweep (विक खाली जाऊन PDL किंवा ओपनिंग लो ची लिक्विडिटी घेऊन वर क्लोज होणे)
     day_low_so_far = float(day_df["low"].min())
     day_high_so_far = float(day_df["high"].max())
     lower_wick = min(c_open, c_close) - c_low
@@ -1118,7 +1119,6 @@ def detect_smart_money_intraday_pre_move(
         and (c_close <= c_open)
     )
 
-    # 2. Bullish / Bearish Fair Value Gap (FVG) किंवा Order Block जवळ टिकून राहणे
     bull_fvg = False
     bear_fvg = False
     if len(day_df) >= 3:
@@ -1128,11 +1128,9 @@ def detect_smart_money_intraday_pre_move(
         if float(b2["high"]) < float(b0["low"]) and float(b1["close"]) < float(b1["open"]):
             bear_fvg = True
 
-    # 3. Tight Accumulation / Distribution + Institutional Volume Absorption
     is_tight_base = cons_range_pct <= squeeze_pct
     has_sm_vol = vol_ratio >= min_vol_mult
 
-    # Bullish SMC Pre-Move
     if (
         has_sm_vol
         and is_tight_base
@@ -1160,7 +1158,6 @@ def detect_smart_money_intraday_pre_move(
             "Setup": f"Open {round(open_gap_pct, 2)}% | Now {round(current_move_pct, 2)}% | {' + '.join(smc_tags)} | Vol {vol_ratio}x",
         }
 
-    # Bearish SMC Pre-Move
     if (
         has_sm_vol
         and is_tight_base
@@ -1197,15 +1194,6 @@ def detect_swing_bullish_pattern_and_pullback(
     pullback_ema_tol=0.025,
     max_today_runup_pct=4.5,
 ):
-    """
-    Swing Trade Detector (दुपारी 3:00 ते 3:25 दरम्यान व स्विंग ट्रेडसाठी):
-    अट अ) 1 दिवसाच्या (1D) Timeframe वर कोणत्याही प्रकारचा Bullish Candlestick Pattern
-          (Hammer, Inverted Hammer, Bullish Engulfing, Piercing Line, Morning Star,
-           Bullish Harami, Dragonfly Doji, Tweezer Bottom, Marubozu Breakout)
-          बनवून पुढच्या दिवसाच्या (आजच्या) कॅन्डलने त्या पॅटर्नच्या High वर क्लोजिंग देणे.
-    अट ब) किंवा स्टॉक Uptrend मध्ये राहून महत्त्वाच्या Moving Average / Support कडे
-          Pullback घेऊन पुन्हा वर वळत आहे (Pullback Reversal).
-    """
     if df_daily is None or df_daily.empty or len(df_daily) < 55:
         return None
 
@@ -1217,9 +1205,9 @@ def detect_swing_bullish_pattern_and_pullback(
     df["VOL_SMA_20"] = df["volume"].rolling(20).mean()
     df["RSI_14"] = compute_rsi(df["close"], 14)
 
-    c_p2 = df.iloc[-3]  # पॅटर्नच्या आधीची कॅन्डल
-    c_p1 = df.iloc[-2]  # कालची 1D कॅन्डल (ज्यावर Bullish Pattern बनला)
-    c_today = df.iloc[-1]  # आजची 1D कॅन्डल (जी त्या पॅटर्नच्या High वर क्लोज देत आहे)
+    c_p2 = df.iloc[-3]
+    c_p1 = df.iloc[-2]
+    c_today = df.iloc[-1]
 
     o_p2, h_p2, l_p2, cl_p2 = float(c_p2["open"]), float(c_p2["high"]), float(c_p2["low"]), float(c_p2["close"])
     o_p1, h_p1, l_p1, cl_p1 = float(c_p1["open"]), float(c_p1["high"]), float(c_p1["low"]), float(c_p1["close"])
@@ -1230,7 +1218,6 @@ def detect_swing_bullish_pattern_and_pullback(
 
     today_chg_pct = ((cl_td - cl_p1) / cl_p1) * 100.0
     if today_chg_pct > max_today_runup_pct:
-        # आधीच खूप मोठी मूव्ह होऊन गेलेली असेल तर टाळा
         return None
 
     vol_sma20 = float(c_today["VOL_SMA_20"]) if pd.notna(c_today["VOL_SMA_20"]) else 0.0
@@ -1239,7 +1226,6 @@ def detect_swing_bullish_pattern_and_pullback(
     if vol_ratio < min_vol_ratio:
         return None
 
-    # 1D Bullish Candlestick Patterns तपासणी (c_p1 वर)
     rng_p1 = h_p1 - l_p1
     body_p1 = abs(cl_p1 - o_p1)
     lower_wick_p1 = min(o_p1, cl_p1) - l_p1
@@ -1248,39 +1234,28 @@ def detect_swing_bullish_pattern_and_pullback(
 
     patterns_found = []
     if rng_p1 > 0:
-        # 1. Hammer / Dragonfly Doji
         if (lower_wick_p1 >= max(body_p1 * 1.8, rng_p1 * 0.50)) and (upper_wick_p1 <= rng_p1 * 0.25) and (cl_p1 >= l_p1 + rng_p1 * 0.60):
             patterns_found.append("Hammer / Dragonfly")
-        # 2. Inverted Hammer
         if (upper_wick_p1 >= max(body_p1 * 1.8, rng_p1 * 0.50)) and (lower_wick_p1 <= rng_p1 * 0.20):
             patterns_found.append("Inverted Hammer")
-        # 3. Bullish Engulfing
         if (cl_p2 < o_p2) and (cl_p1 > o_p1) and (o_p1 <= cl_p2) and (cl_p1 >= o_p2):
             patterns_found.append("Bullish Engulfing")
-        # 4. Piercing Line
         if (cl_p2 < o_p2) and (cl_p1 > o_p1) and (o_p1 < l_p2) and (cl_p1 > mid_p2) and (cl_p1 < o_p2):
             patterns_found.append("Piercing Line")
-        # 5. Bullish Harami
         if (cl_p2 < o_p2) and (cl_p1 > o_p1) and (o_p1 >= cl_p2) and (cl_p1 <= o_p2) and (body_p1 < abs(cl_p2 - o_p2) * 0.7):
             patterns_found.append("Bullish Harami")
-        # 6. Tweezer Bottom
         if (cl_p2 < o_p2) and (cl_p1 > o_p1) and (abs(l_p1 - l_p2) / max(l_p1, 1.0) <= 0.003):
             patterns_found.append("Tweezer Bottom")
-        # 7. Morning Star (3-candle)
         if len(df) >= 4:
             c_p3 = df.iloc[-4]
             o_p3, cl_p3 = float(c_p3["open"]), float(c_p3["close"])
             if (cl_p3 < o_p3) and (abs(cl_p2 - o_p2) <= abs(cl_p3 - o_p3) * 0.45) and (cl_p1 > o_p1) and (cl_p1 > (o_p3 + cl_p3) / 2.0):
                 patterns_found.append("Morning Star")
-        # 8. Strong Bullish Candle
         if (cl_p1 > o_p1) and (body_p1 / rng_p1 >= 0.70):
             patterns_found.append("Bullish Marubozu / Thrust")
 
-    # अट: पुढच्या दिवसाच्या (आजच्या) कॅन्डलने कालच्या Bullish Pattern च्या High वर क्लोजिंग देणे
     closed_above_pattern_high = (cl_td > h_p1) and (cl_td > o_td)
 
-    # Pullback Check: Uptrend (EMA20 > EMA50 किंवा Close > EMA50/200) मध्ये मागील ३-५ दिवसांत EMA 10/20/50 कडे Pullback घेऊन बाऊन्स होणे
-    ema10 = float(c_today["EMA_10"])
     ema20 = float(c_today["EMA_20"])
     ema50 = float(c_today["EMA_50"])
     ema200 = float(c_today["EMA_200"])
@@ -1577,7 +1552,6 @@ def detect_pre_momentum_5m(
             pdl = float(prev_d["low"].iloc[-1])
             prev_close = float(prev_d["close"].iloc[-1])
 
-    # कालच्या क्लोजच्या तुलनेत आज <= 1% ओपन व आधीच मोठी मूव्ह न झालेले स्टॉक्सच घ्या
     open_gap_pct = 0.0
     now_chg_pct = 0.0
     if prev_close and prev_close > 0:
@@ -1718,12 +1692,9 @@ def run_index_background_alerts(fyers, tg_token, tg_chat_id, ntfy_topic, state, 
             for ev in ev_list:
                 d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
                 tg_msg = (
-                    f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>
-"
-                    f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}
-"
-                    f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})
-"
+                    f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>\n"
+                    f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}\n"
+                    f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})\n"
                     f"Trigger: {ev['Action_&_Pattern']}"
                 )
                 p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
@@ -1778,9 +1749,7 @@ def run_background_alert_cycle(
 
     now_ist = datetime.now(IST)
     cur_t = now_ist.time()
-    # Intraday अलर्ट्स सकाळी 9:15 ते 9:45 पर्यंत प्राधान्याने (किंवा मॅन्युअल स्कॅनमध्ये नेहमी)
     in_intraday_morning_window = (dt_time(9, 15) <= cur_t <= dt_time(9, 45)) if enforce_time_windows else True
-    # Swing Trade अलर्ट्स दुपारी 3:00 ते 3:25 पर्यंत प्राधान्याने
     in_swing_afternoon_window = (dt_time(15, 0) <= cur_t <= dt_time(15, 25)) if enforce_time_windows else True
 
     fyers = fyersModel.FyersModel(client_id=cid, is_async=False, token=token, log_path="")
@@ -1806,7 +1775,6 @@ def run_background_alert_cycle(
             tv_link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
             ltp = round(float(df_5m["close"].iloc[-1]), 2) if not df_5m.empty else 0.0
 
-            # 1. Intraday Smart Money Pre-Move (सकाळी 9:45 पर्यंत)
             if enable_smc_intraday and in_intraday_morning_window and not df_d.empty and not df_5m.empty:
                 smc_hit = detect_smart_money_intraday_pre_move(
                     df_daily=df_d,
@@ -1821,14 +1789,10 @@ def run_background_alert_cycle(
                     s_bias = "Bullish" if smc_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{s_bias}|SMC_Intraday"
                     tg_text = (
-                        f"<b>⚡ [INTRADAY - 9:45 Window] {smc_hit['Signal']}: {short_name}</b> ({sector})
-"
-                        f"Type: <b>{smc_hit['Trade_Type']}</b> | Open Gap: {smc_hit['Open_Gap_%']:+}% | Now: {smc_hit['Now_Chg_%']:+}%
-"
-                        f"LTP: <b>₹{smc_hit['LTP']}</b> | VWAP: ₹{smc_hit['VWAP']} | Time: {smc_hit['Time']}
-"
-                        f"Setup: {smc_hit['Setup']}
-"
+                        f"<b>⚡ [INTRADAY - 9:45 Window] {smc_hit['Signal']}: {short_name}</b> ({sector})\n"
+                        f"Type: <b>{smc_hit['Trade_Type']}</b> | Open Gap: {smc_hit['Open_Gap_%']:+}% | Now: {smc_hit['Now_Chg_%']:+}%\n"
+                        f"LTP: <b>₹{smc_hit['LTP']}</b> | VWAP: ₹{smc_hit['VWAP']} | Time: {smc_hit['Time']}\n"
+                        f"Setup: {smc_hit['Setup']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"[INTRADAY] {smc_hit['Signal']}: {short_name} ₹{smc_hit['LTP']}"
@@ -1844,7 +1808,6 @@ def run_background_alert_cycle(
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
 
-            # 2. Intraday Pre-Momentum 5m (सकाळी 9:45 पर्यंत, <=1% ओपन)
             if enable_pre_momentum and in_intraday_morning_window and not df_5m.empty:
                 pre_hit = detect_pre_momentum_5m(
                     df_5m=df_5m,
@@ -1862,12 +1825,9 @@ def run_background_alert_cycle(
                     p_bias = "Bullish" if pre_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{p_bias}|PreMom|{pre_hit['Time']}"
                     tg_text = (
-                        f"<b>⚡ [INTRADAY] {pre_hit['Signal']}: {short_name}</b> ({sector})
-"
-                        f"Type: <b>Intraday</b> | LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}
-"
-                        f"Setup: {pre_hit['Setup']}
-"
+                        f"<b>⚡ [INTRADAY] {pre_hit['Signal']}: {short_name}</b> ({sector})\n"
+                        f"Type: <b>Intraday</b> | LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
+                        f"Setup: {pre_hit['Setup']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"[INTRADAY] {pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
@@ -1883,7 +1843,6 @@ def run_background_alert_cycle(
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
 
-            # 3. Intraday 1D Candlestick + 5m Confirmation (सकाळी 9:45 पर्यंत)
             if enable_1d_5m_confirm and in_intraday_morning_window and not df_d.empty and not df_5m.empty:
                 bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                 if bias:
@@ -1895,12 +1854,9 @@ def run_background_alert_cycle(
                         dedup_key = f"{short_name}|{bias}|{tag_type}|{trig_time or op_info}"
                         detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
                         tg_text = (
-                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} [INTRADAY]: {short_name}</b> ({sector})
-"
-                            f"Type: <b>Intraday</b> | LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>
-"
-                            f"Pattern: {pattern_name} | {detail_str}
-"
+                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} [INTRADAY]: {short_name}</b> ({sector})\n"
+                            f"Type: <b>Intraday</b> | LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
+                            f"Pattern: {pattern_name} | {detail_str}\n"
                             f"<a href='{tv_link}'>Open Chart</a>"
                         )
                         push_title = f"[INTRADAY] {'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
@@ -1916,7 +1872,6 @@ def run_background_alert_cycle(
                         if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                             new_count += 1
 
-            # 4. Swing Trade: 1D Bullish Pattern High वर Next Candle Close + Pullback (दुपारी 3:00 ते 3:25 पर्यंत)
             if enable_swing_pattern_pullback and in_swing_afternoon_window and not df_d.empty:
                 sw_row = detect_swing_bullish_pattern_and_pullback(
                     df_daily=df_d,
@@ -1925,12 +1880,9 @@ def run_background_alert_cycle(
                 if sw_row:
                     dedup_key = f"{short_name}|Swing1DPatternPullback|{sw_row['1D_Pattern']}"
                     tg_text = (
-                        f"<b>📈 [SWING TRADE - 3:00–3:25 PM] {short_name}</b> ({sector})
-"
-                        f"Type: <b>Swing Trade</b> | Close: <b>₹{sw_row['Close']}</b> (Pattern High ₹{sw_row['Pattern_High']} वर Close)
-"
-                        f"Setup: {sw_row['Setup']}
-"
+                        f"<b>📈 [SWING TRADE - 3:00–3:25 PM] {short_name}</b> ({sector})\n"
+                        f"Type: <b>Swing Trade</b> | Close: <b>₹{sw_row['Close']}</b> (Pattern High ₹{sw_row['Pattern_High']} वर Close)\n"
+                        f"Setup: {sw_row['Setup']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"[SWING TRADE] {short_name} ₹{sw_row['Close']}"
@@ -1946,7 +1898,6 @@ def run_background_alert_cycle(
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
 
-            # 5. Swing Trade: 5-Rule Technical Setup (दुपारी 3:00 ते 3:25 पर्यंत)
             if enable_n500_5rule and in_swing_afternoon_window and not df_d.empty:
                 n_row = evaluate_nifty500_stock(
                     symbol=fyers_symbol,
@@ -1961,12 +1912,9 @@ def run_background_alert_cycle(
                     dedup_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
                     detail_str = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
                     tg_text = (
-                        f"<b>🎯 [SWING TRADE - 5-Rule] {short_name}</b> ({sector})
-"
-                        f"Type: <b>Swing Trade</b> | Close: <b>₹{n_row['Close']}</b> | {detail_str}
-"
-                        f"RSI: {n_row['RSI_Yest_to_Now']}
-"
+                        f"<b>🎯 [SWING TRADE - 5-Rule] {short_name}</b> ({sector})\n"
+                        f"Type: <b>Swing Trade</b> | Close: <b>₹{n_row['Close']}</b> | {detail_str}\n"
+                        f"RSI: {n_row['RSI_Yest_to_Now']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"[SWING TRADE] 5-Rule: {short_name} ₹{n_row['Close']}"
@@ -2004,7 +1952,6 @@ def _server_background_worker(universe_snapshot):
             full_day_on = bool(st_cfg.get("bg_scan_full_day", True))
 
             cur_t = now_ist.time()
-            # सकाळी 9:15 ते 9:45 (Intraday साठी) आणि दुपारी 3:00 ते 3:25 (Swing Trade साठी)
             in_intraday_win = (dt_time(9, 15) <= cur_t <= dt_time(9, 45))
             in_swing_win = (dt_time(15, 0) <= cur_t <= dt_time(15, 25))
             in_market = (now_ist.weekday() < 5) and (in_intraday_win or in_swing_win or (full_day_on and dt_time(9, 15) <= cur_t <= dt_time(15, 30)))
@@ -2044,6 +1991,342 @@ def start_persistent_bg_worker(universe_tuple):
     t = threading.Thread(target=_server_background_worker, args=(list(universe_tuple),), daemon=True)
     t.start()
     return True
+
+
+def _run_manual_screener_thread(scan_state, params, universe_list):
+    try:
+        fyers = fyersModel.FyersModel(client_id=params["cid"], is_async=False, token=params["token"], log_path="")
+        smc_intraday_list = []
+        pre_mom_list = []
+        swing_pattern_list = []
+        five_rule_matches = []
+        matches = []
+        bullish_15_to_5 = []
+        bearish_15_to_5 = []
+        errors = []
+
+        alert_state = load_alert_state()
+        sent_keys_set = set(alert_state.get("sent_keys", []))
+        sent_alerts_now = 0
+
+        total = len(universe_list)
+        need_long_daily = params["enable_n500_5rule"] or params["enable_swing_pattern_pullback"]
+        bias_filter = params["bias_filter"]
+        notify_on_scan = params["notify_on_scan"]
+        tg_tok_val = params["tg_tok"]
+        tg_cid_val = params["tg_cid"]
+        ntfy_val = params["ntfy"]
+
+        for idx, (fyers_symbol, short_name, sector, src_tag) in enumerate(universe_list):
+            if not scan_state.get("running", False):
+                break
+            scan_state["status"] = f"स्कॅनिंग (युनिक): {short_name} ({idx + 1}/{total})"
+            scan_state["progress"] = (idx + 1) / max(total, 1)
+            try:
+                df_d = get_candles(fyers, fyers_symbol, "D", 320 if need_long_daily else 45)
+                df_5m_raw = get_candles(fyers, fyers_symbol, "5", 7)
+                df_5m = get_closed_5m_df(df_5m_raw)
+                if df_5m.empty:
+                    df_5m = df_5m_raw
+                df_15m = get_candles(fyers, fyers_symbol, "15", 7)
+
+                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+
+                if params["enable_smc_intraday"] and not df_d.empty and not df_5m.empty:
+                    smc_hit = detect_smart_money_intraday_pre_move(
+                        df_daily=df_d,
+                        df_5m=df_5m,
+                        max_open_gap_pct=params["max_open_gap_pct"],
+                        max_already_moved_pct=params["max_already_moved_pct"],
+                        min_vol_mult=params["pre_vol_mult"],
+                        squeeze_pct=params["pre_squeeze_pct"],
+                        min_rsi_5m=params["pre_min_rsi"],
+                    )
+                    if smc_hit:
+                        smc_is_bull = smc_hit["Signal"].startswith("🟢")
+                        allow_smc = (
+                            bias_filter == "दोन्ही (Bullish & Bearish)"
+                            or (bias_filter == "फक्त Bullish" and smc_is_bull)
+                            or (bias_filter == "फक्त Bearish" and not smc_is_bull)
+                        )
+                        if allow_smc:
+                            smc_intraday_list.append({
+                                "Trade_Type": "⚡ Intraday",
+                                "Signal": smc_hit["Signal"],
+                                "Stock": short_name,
+                                "Group": src_tag,
+                                "Sector": sector,
+                                "Time": smc_hit["Time"],
+                                "Open_Gap_%": smc_hit["Open_Gap_%"],
+                                "Now_Chg_%": smc_hit["Now_Chg_%"],
+                                "LTP": smc_hit["LTP"],
+                                "VWAP": smc_hit["VWAP"],
+                                "5m_Vol_x": smc_hit["5m_Vol_x"],
+                                "Setup": smc_hit["Setup"],
+                                "Chart": tv_url,
+                            })
+                            if notify_on_scan:
+                                d_key = f"{short_name}|{'Bullish' if smc_is_bull else 'Bearish'}|SMC_Intraday"
+                                t_html = (
+                                    f"<b>⚡ [INTRADAY] {smc_hit['Signal']}: {short_name}</b> ({src_tag})\n"
+                                    f"Type: <b>Intraday</b> | LTP: <b>₹{smc_hit['LTP']}</b> | Time: {smc_hit['Time']}\n"
+                                    f"Setup: {smc_hit['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
+                                )
+                                a_row = {
+                                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                    "trade_type": "⚡ Intraday",
+                                    "stock": short_name,
+                                    "bias": smc_hit["Signal"],
+                                    "ltp": smc_hit["LTP"],
+                                    "detail": smc_hit["Setup"],
+                                }
+                                if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[INTRADAY] {smc_hit['Signal']}: {short_name}", smc_hit["Setup"], a_row, sent_keys_set, alert_state):
+                                    sent_alerts_now += 1
+
+                if params["enable_pre_momentum"] and not df_5m.empty:
+                    p_hit = detect_pre_momentum_5m(
+                        df_5m=df_5m,
+                        df_daily=df_d,
+                        vol_mult=params["pre_vol_mult"],
+                        squeeze_pct=params["pre_squeeze_pct"],
+                        near_level_pct=params["pre_near_pct"],
+                        min_rsi_5m=params["pre_min_rsi"],
+                        require_vwap_ema=params["require_vwap_ema"],
+                        require_orb_or_pdhl_vol=params["require_orb_or_pdhl_vol"],
+                        max_open_gap_pct=params["max_open_gap_pct"],
+                        max_already_moved_pct=params["max_already_moved_pct"],
+                    )
+                    if p_hit:
+                        p_is_bull = p_hit["Signal"].startswith("🟢")
+                        allow_p = (
+                            bias_filter == "दोन्ही (Bullish & Bearish)"
+                            or (bias_filter == "फक्त Bullish" and p_is_bull)
+                            or (bias_filter == "फक्त Bearish" and not p_is_bull)
+                        )
+                        if allow_p:
+                            pre_mom_list.append({
+                                "Trade_Type": "⚡ Intraday",
+                                "Signal": p_hit["Signal"],
+                                "Stock": short_name,
+                                "Group": src_tag,
+                                "Sector": sector,
+                                "Time": p_hit["Time"],
+                                "Open_Gap_%": p_hit["Open_Gap_%"],
+                                "Now_Chg_%": p_hit["Now_Chg_%"],
+                                "LTP": p_hit["LTP"],
+                                "VWAP": p_hit["VWAP"],
+                                "5m_Vol_x": p_hit["5m_Vol_x"],
+                                "Range_%": p_hit["Range_%"],
+                                "RSI_5m": p_hit["RSI_5m"],
+                                "Setup": p_hit["Setup"],
+                                "Chart": tv_url,
+                            })
+                            if notify_on_scan:
+                                d_key = f"{short_name}|{'Bullish' if p_is_bull else 'Bearish'}|PreMom|{p_hit['Time']}"
+                                t_html = (
+                                    f"<b>⚡ [INTRADAY] {p_hit['Signal']}: {short_name}</b> ({src_tag})\n"
+                                    f"Type: <b>Intraday</b> | LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}\n"
+                                    f"Setup: {p_hit['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
+                                )
+                                a_row = {
+                                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                    "trade_type": "⚡ Intraday",
+                                    "stock": short_name,
+                                    "bias": p_hit["Signal"],
+                                    "ltp": p_hit["LTP"],
+                                    "detail": p_hit["Setup"],
+                                }
+                                if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[INTRADAY] {p_hit['Signal']}: {short_name} ₹{p_hit['LTP']}", p_hit["Setup"], a_row, sent_keys_set, alert_state):
+                                    sent_alerts_now += 1
+
+                if params["enable_swing_pattern_pullback"] and not df_d.empty:
+                    sw_row = detect_swing_bullish_pattern_and_pullback(
+                        df_daily=df_d,
+                        min_vol_ratio=params["min_vol_ratio"],
+                    )
+                    if sw_row:
+                        swing_pattern_list.append({
+                            "Trade_Type": "📈 Swing Trade",
+                            "Signal": sw_row["Signal"],
+                            "Stock": short_name,
+                            "Group": src_tag,
+                            "Sector": sector,
+                            "Close": sw_row["Close"],
+                            "Pattern_High": sw_row["Pattern_High"],
+                            "Day_Chg_%": sw_row["Day_Chg_%"],
+                            "1D_Pattern": sw_row["1D_Pattern"],
+                            "Pullback": sw_row["Pullback_Status"],
+                            "RSI_1D": sw_row["RSI_1D"],
+                            "Vol_x": sw_row["Vol_x"],
+                            "Setup": sw_row["Setup"],
+                            "Chart": tv_url,
+                        })
+                        if notify_on_scan:
+                            d_key = f"{short_name}|Swing1DPatternPullback|{sw_row['1D_Pattern']}"
+                            t_html = (
+                                f"<b>📈 [SWING TRADE] {short_name}</b> ({src_tag})\n"
+                                f"Type: <b>Swing Trade</b> | Close: <b>₹{sw_row['Close']}</b>\n"
+                                f"Setup: {sw_row['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
+                            )
+                            a_row = {
+                                "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                "trade_type": "📈 Swing Trade",
+                                "stock": short_name,
+                                "bias": sw_row["Signal"],
+                                "ltp": sw_row["Close"],
+                                "detail": sw_row["Setup"],
+                            }
+                            if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[SWING TRADE] {short_name} ₹{sw_row['Close']}", sw_row["Setup"], a_row, sent_keys_set, alert_state):
+                                sent_alerts_now += 1
+
+                if params["enable_n500_5rule"] and not df_d.empty:
+                    n_row = evaluate_nifty500_stock(
+                        symbol=fyers_symbol,
+                        df=df_d,
+                        min_price=params["min_price"],
+                        max_price=params["max_price"],
+                        min_vol_ratio=params["min_vol_ratio"],
+                        min_turnover=params["min_turnover"],
+                        support_tol=params["support_tol"],
+                    )
+                    if n_row and not (params["exclude_bearish"] and str(n_row.get("News Sentiment", "")).startswith("🔴 Bearish")):
+                        n_row["Stock"] = short_name
+                        n_row["Group"] = src_tag
+                        five_rule_matches.append(n_row)
+                        if notify_on_scan:
+                            d_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
+                            det_s = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
+                            t_html = (
+                                f"<b>🎯 [SWING TRADE - 5-Rule] {short_name}</b> ({src_tag})\n"
+                                f"Type: <b>Swing Trade</b> | Close: <b>₹{n_row['Close']}</b> | {det_s}\nRSI: {n_row['RSI_Yest_to_Now']}\n<a href='{tv_url}'>Open Chart</a>"
+                            )
+                            a_row = {
+                                "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                "trade_type": "📈 Swing Trade",
+                                "stock": short_name,
+                                "bias": "🎯 5-Rule Match",
+                                "ltp": n_row["Close"],
+                                "detail": det_s,
+                            }
+                            if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[SWING TRADE] 5-Rule: {short_name} ₹{n_row['Close']}", det_s, a_row, sent_keys_set, alert_state):
+                                sent_alerts_now += 1
+
+                if params["enable_1d_5m_confirm"] and not df_d.empty and not df_5m.empty:
+                    bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=params["min_vol_mult"])
+                    if bias:
+                        is_bull = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bullish") and bias == "Bullish"
+                        is_bear = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bearish") and bias == "Bearish"
+                        if is_bull or is_bear:
+                            sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
+                            confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=True)
+                            if confirmed:
+                                matches.append({
+                                    "Trade_Type": "⚡ Intraday",
+                                    "Signal": sig_label,
+                                    "Stock": short_name,
+                                    "Group": src_tag,
+                                    "Sector": sector,
+                                    "1D_Pattern": pattern_name,
+                                    "5m_Confirm_Time": trig_time,
+                                    "LTP": round(df_5m["close"].iloc[-1], 2),
+                                    "1D_Vol": f"{rel_vol}x",
+                                    "Chart": tv_url
+                                })
+
+                            op_ok, op_info = check_first_15m_to_next_5m(df_15m, df_5m, bias)
+                            if op_ok:
+                                row_item = {
+                                    "Trade_Type": "⚡ Intraday",
+                                    "Stock": short_name,
+                                    "Group": src_tag,
+                                    "Sector": sector,
+                                    "1D_Pattern": pattern_name,
+                                    "15m_to_5m_Close": op_info,
+                                    "LTP": round(df_5m["close"].iloc[-1], 2),
+                                    "1D_Vol": f"{rel_vol}x",
+                                    "Chart": tv_url
+                                }
+                                if bias == "Bullish":
+                                    bullish_15_to_5.append(row_item)
+                                else:
+                                    bearish_15_to_5.append(row_item)
+
+                if (idx + 1) % 10 == 0:
+                    time.sleep(0.1)
+            except Exception as e:
+                if len(errors) < 5:
+                    errors.append(f"{short_name}: {e}")
+
+        alert_state["sent_keys"] = list(sent_keys_set)
+        save_alert_state(alert_state)
+
+        scan_state["results"] = {
+            "smc_intraday_list": smc_intraday_list,
+            "pre_mom_list": pre_mom_list,
+            "swing_pattern_list": swing_pattern_list,
+            "five_rule_matches": five_rule_matches,
+            "matches": matches,
+            "bullish_15_to_5": bullish_15_to_5,
+            "bearish_15_to_5": bearish_15_to_5,
+            "completed_at": datetime.now(IST).strftime("%I:%M:%S %p IST"),
+        }
+        scan_state["errors"] = errors
+        scan_state["sent_alerts"] = sent_alerts_now
+        scan_state["status"] = f"✅ स्कॅनिंग पूर्ण झाले ({scan_state['results']['completed_at']})"
+    except Exception as ex:
+        scan_state["status"] = f"❌ एरर: {ex}"
+    finally:
+        scan_state["running"] = False
+
+
+def _run_news_scan_thread(news_state, target_stocks, sentiment_choice, min_impact_choice):
+    try:
+        all_news_hits = []
+        market_news = fetch_stock_news("Indian Stock Market Nifty Sensex", days_window=7)
+        news_state["market_news"] = market_news or []
+
+        total = len(target_stocks)
+        for idx, (_, short_name, sector, src_tag) in enumerate(target_stocks):
+            if not news_state.get("running", False):
+                break
+            news_state["status"] = f"Analyzing Next-Day News Impact: {short_name} ({idx + 1}/{total})"
+            news_state["progress"] = (idx + 1) / max(total, 1)
+            news_items = fetch_stock_news(short_name, days_window=7)
+            if news_items:
+                impact_score, expected_move, catalyst_str, impact_level = evaluate_next_day_news_impact(news_items)
+                if sentiment_choice.startswith("🟢") and not expected_move.startswith("🟢"):
+                    continue
+                if sentiment_choice.startswith("🔴") and not expected_move.startswith("🔴"):
+                    continue
+                if min_impact_choice == "⚡ High & Very High Only" and impact_score < 7.0:
+                    continue
+                if min_impact_choice == "🔥 Very High Only" and impact_score < 12.0:
+                    continue
+
+                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+                all_news_hits.append({
+                    "Impact_Level": impact_level,
+                    "Impact_Score": impact_score,
+                    "Next_Day_Outlook": expected_move,
+                    "Stock": short_name,
+                    "Group": src_tag,
+                    "Sector": sector,
+                    "Key_Catalyst": catalyst_str,
+                    "Published_IST": news_items[0]["published"],
+                    "Source": news_items[0]["source"],
+                    "Top_Headline": news_items[0]["title"],
+                    "Read_Article": news_items[0]["eng_link"],
+                    "Chart": tv_url,
+                    "All_News": news_items,
+                })
+
+        all_news_hits.sort(key=lambda x: x["Impact_Score"], reverse=True)
+        news_state["hits"] = all_news_hits
+        news_state["status"] = f"✅ बातम्यांचे विश्लेषण पूर्ण ({datetime.now(IST).strftime('%I:%M:%S %p IST')})"
+    except Exception as ex:
+        news_state["status"] = f"❌ एरर: {ex}"
+    finally:
+        news_state["running"] = False
 
 
 store = load_store()
@@ -2147,8 +2430,7 @@ start_persistent_bg_worker(tuple(merged_unique_list))
 cur_alert_st = load_alert_state()
 last_bg_info = cur_alert_st.get("last_bg_run") or "प्रतीक्षेत (सकाळी 9:15–9:45 Intraday व दुपारी 3:00–3:25 Swing Trade)"
 st.caption(
-    f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}  
-"
+    f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}  \n"
     f"🤖 Background Worker स्थिती: **{'सक्रिय (Screen Off मध्येही चालू)' if store.get('bg_worker_enabled', True) else 'बंद'}** | शेवटचा बॅकग्राउंड स्कॅन: **{last_bg_info}**"
 )
 
@@ -2166,12 +2448,12 @@ with tab_indices:
     st.subheader("📈 Nifty 50, BankNifty & Sensex — OI Support/Resistance व Level Breakout/Pattern Alerts")
     st.caption(
         "फक्त पूर्ण बंद झालेल्या (Closed) 5m कॅन्डलवर मागील दिवसांचे OHLC व Major Levels (Pivot, R1/S1, OI S&R, Round Levels) "
-        "तपासले जातात, ज्यामुळे दर ५ मिनिटांनी येणारे फॉल्स पॅटर्न थांबतात."
+        "तपासले जातात. हे सेक्शन स्वतंत्ररीत्या अपडेट होते त्यामुळे संपूर्ण पेज रिफ्रेश होत नाही."
     )
 
     col_oi1, col_oi2, col_oi3 = st.columns([2, 1, 1])
     with col_oi1:
-        auto_refresh_15m = st.toggle("🔄 दर ५ मिनिटांनी इंडेक्स लेव्हल व पॅटर्न ऑटो-स्कॅन सुरू ठेवा", value=True)
+        auto_refresh_15m = st.toggle("🔄 दर ५ मिनिटांनी इंडेक्स लेव्हल व पॅटर्न ऑटो-स्कॅन सुरू ठेवा", value=False)
     with col_oi2:
         strike_depth = st.selectbox("Strikes Range (±)", [8, 10, 12, 15], index=2)
     with col_oi3:
@@ -2225,13 +2507,11 @@ with tab_indices:
                 else:
                     st.metric(label="Spot LTP", value=f"{summary['spot']:,.2f}", delta=summary["trend"])
                     res_msg = (
-                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  
-"
+                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  \n"
                         f"(CE Chg OI: {summary['res1_chg_oi']:+,} | R2: {int(summary['resistance_2']):,})"
                     )
                     sup_msg = (
-                        f"🟢 **Support 1:** {int(summary['support_1']):,}  
-"
+                        f"🟢 **Support 1:** {int(summary['support_1']):,}  \n"
                         f"(PE Chg OI: {summary['sup1_chg_oi']:+,} | S2: {int(summary['support_2']):,})"
                     )
                     st.error(res_msg)
@@ -2253,12 +2533,9 @@ with tab_indices:
                     if send_idx_push:
                         d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
                         tg_msg = (
-                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>
-"
-                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}
-"
-                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})
-"
+                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>\n"
+                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}\n"
+                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})\n"
                             f"Trigger: {ev['Action_&_Pattern']}"
                         )
                         p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
@@ -2319,7 +2596,7 @@ with tab_sectorial_flow:
     with sec_c2:
         top_n_sectors = st.slider("किती टॉप सेक्टर्सचे स्टॉक्स तपासायचे?", 1, 6, 3, 1, key="top_n_sec")
     with sec_c3:
-        sec_auto_refresh = st.toggle("🔄 दर ५ मिनिटांनी सेक्टर फ्लो अपडेट करा", value=True, key="sec_auto_tog")
+        sec_auto_refresh = st.toggle("🔄 दर ५ मिनिटांनी सेक्टर फ्लो अपडेट करा", value=False, key="sec_auto_tog")
 
     run_sec_scan = st.button("🚀 आताच Sectorial Money Flow व Strong Stocks स्कॅन करा", type="primary", use_container_width=True)
 
@@ -2416,16 +2693,16 @@ with tab_sectorial_flow:
     render_sectorial_flow_dashboard()
 
 # ==============================================================================
-# TAB 3: COMBINED FnO + NIFTY 500 SCREENER (INTRADAY SMC + SWING TRADE)
+# TAB 3: COMBINED FnO + NIFTY 500 SCREENER (NON-BLOCKING BACKGROUND SCAN)
 # ==============================================================================
 with tab_combined_screener:
     st.subheader("⚡📈 टॅब ३: एकत्रित FnO + Nifty 500 Screener (Intraday Pre-Move + Swing Trade)")
     st.caption(
         "• **Intraday (सकाळी 9:45 पर्यंत):** आधीच मोठी मूव्ह झालेले स्टॉक्स वगळून, कालच्या क्लोजच्या तुलनात **<= 1% ओपन** होऊन "
-        "Smart Money Concept (Liquidity Sweep, FVG, Order Block / VWAP Accumulation) नुसार मोठी मूव्ह देऊ शकणारे स्टॉक्स.  
-"
+        "Smart Money Concept (Liquidity Sweep, FVG, Order Block / VWAP Accumulation) नुसार मोठी मूव्ह देऊ शकणारे स्टॉक्स.  \n"
         "• **Swing Trade (दुपारी 3:00 ते 3:25 पर्यंत):** 1D Timeframe वर कोणताही Bullish Candlestick Pattern बनवून पुढच्या दिवसाच्या कॅन्डलने "
-        "त्या पॅटर्नच्या High वर क्लोजिंग दिलेले किंवा Pullback घेणारे स्टॉक्स."
+        "त्या पॅटर्नच्या High वर क्लोजिंग दिलेले किंवा Pullback घेणारे स्टॉक्स.  \n"
+        "• **Non-Blocking Scan:** स्कॅन बॅकग्राउंड थ्रेडमध्ये चालतो, त्यामुळे स्कॅन चालू असतानाही तुम्ही इतर ऑप्शन्स आणि टॅब्स सहज वापरू शकता."
     )
 
     col1, col2, col3, col4 = st.columns(4)
@@ -2478,7 +2755,7 @@ with tab_combined_screener:
     with bg_col1:
         bg_auto_timed = st.checkbox(
             "🤖 ऑटो-शेड्यूल अलर्ट्स: Intraday सकाळी 9:15–9:45 व Swing Trade दुपारी 3:00–3:25 दरम्यान ऑटो-स्कॅन सुरू ठेवा",
-            value=True
+            value=False
         )
     with bg_col2:
         run_bg_now = st.button("🔔 आताच बॅकग्राउंड अलर्ट चेक करा")
@@ -2534,414 +2811,216 @@ with tab_combined_screener:
 
     background_alert_watcher()
 
-    if st.button("🚀 एकत्रित स्कॅन सुरू करा (Intraday + Swing Trade)", type="primary"):
+    scan_state = st.session_state["bg_manual_scan_state"]
+    btn_c1, btn_c2 = st.columns([3, 1])
+    with btn_c1:
+        start_scan_clicked = st.button(
+            "🚀 एकत्रित स्कॅन सुरू करा (Intraday + Swing Trade)",
+            type="primary",
+            disabled=scan_state.get("running", False),
+            use_container_width=True,
+        )
+    with btn_c2:
+        stop_scan_clicked = st.button(
+            "⏹️ स्कॅन थांबवा",
+            disabled=not scan_state.get("running", False),
+            use_container_width=True,
+        )
+
+    if stop_scan_clicked and scan_state.get("running", False):
+        scan_state["running"] = False
+        scan_state["status"] = "⏹️ वापरकर्त्याने स्कॅन थांबवले."
+
+    if start_scan_clicked and not scan_state.get("running", False):
         current_store = load_store()
         active_token = current_store.get("access_token", "").strip()
         active_cid = current_store.get("client_id", "").strip()
-        tg_tok_val = current_store.get("telegram_bot_token", "").strip()
-        tg_cid_val = current_store.get("telegram_chat_id", "").strip()
-        ntfy_val = current_store.get("ntfy_topic", "").strip()
-
         if not active_token or not active_cid:
             st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
         else:
-            fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
-            smc_intraday_list = []
-            pre_mom_list = []
-            swing_pattern_list = []
-            five_rule_matches = []
-            matches = []
-            bullish_15_to_5 = []
-            bearish_15_to_5 = []
-            errors = []
+            scan_state["running"] = True
+            scan_state["progress"] = 0.0
+            scan_state["status"] = "स्कॅनिंग सुरू होत आहे..."
+            scan_state["errors"] = []
+            scan_state["sent_alerts"] = 0
+            params = {
+                "cid": active_cid,
+                "token": active_token,
+                "tg_tok": current_store.get("telegram_bot_token", "").strip(),
+                "tg_cid": current_store.get("telegram_chat_id", "").strip(),
+                "ntfy": current_store.get("ntfy_topic", "").strip(),
+                "bias_filter": bias_filter,
+                "notify_on_scan": notify_on_scan,
+                "enable_smc_intraday": enable_smc_intraday,
+                "max_open_gap_pct": max_open_gap_pct,
+                "max_already_moved_pct": max_already_moved_pct,
+                "pre_vol_mult": pre_vol_mult,
+                "pre_squeeze_pct": pre_squeeze_pct,
+                "pre_near_pct": pre_near_pct,
+                "pre_min_rsi": pre_min_rsi,
+                "require_vwap_ema": require_vwap_ema,
+                "require_orb_or_pdhl_vol": require_orb_or_pdhl_vol,
+                "enable_pre_momentum": enable_pre_momentum,
+                "enable_swing_pattern_pullback": enable_swing_pattern_pullback,
+                "enable_n500_5rule": enable_n500_5rule,
+                "min_price": min_price,
+                "max_price": max_price,
+                "min_vol_ratio": min_vol_ratio,
+                "min_turnover": min_turnover_cr * 1_00_00_000,
+                "support_tol": support_tol_pct / 100.0,
+                "exclude_bearish": exclude_bearish,
+                "enable_1d_5m_confirm": enable_1d_5m_confirm,
+                "min_vol_mult": min_vol_mult,
+            }
+            t_scan = threading.Thread(
+                target=_run_manual_screener_thread,
+                args=(scan_state, params, list(merged_unique_list)),
+                daemon=True,
+            )
+            t_scan.start()
 
-            alert_state = load_alert_state()
-            sent_keys_set = set(alert_state.get("sent_keys", []))
-            sent_alerts_now = 0
+    # Non-blocking fragment: polls ONLY this result panel every 2 seconds while running, without touching other tabs/widgets!
+    @st.fragment(run_every=2 if scan_state.get("running", False) else None)
+    def render_screener_scan_results():
+        st_scan = st.session_state["bg_manual_scan_state"]
+        if st_scan.get("running", False):
+            st.progress(min(max(float(st_scan.get("progress", 0.0)), 0.0), 1.0))
+            st.info(f"⏳ {st_scan.get('status', 'स्कॅनिंग सुरू आहे...')} (तुम्ही या दरम्यान इतर टॅब्स व ऑप्शन्स वापरू शकता)")
+        elif st_scan.get("status"):
+            st.caption(st_scan["status"])
 
-            progress = st.progress(0)
-            status_text = st.empty()
-            total = len(merged_unique_list)
-            need_long_daily = enable_n500_5rule or enable_swing_pattern_pullback
+        if st_scan.get("sent_alerts", 0) > 0:
+            st.success(f"📲 {st_scan['sent_alerts']} नवीन स्टॉक्सचे नोटिफिकेशन Telegram आणि मोबाईलवर पाठवले आहेत!")
 
-            for idx, (fyers_symbol, short_name, sector, src_tag) in enumerate(merged_unique_list):
-                status_text.text(f"स्कॅनिंग (युनिक): {short_name} ({idx + 1}/{total})")
-                try:
-                    df_d = get_candles(fyers, fyers_symbol, "D", 320 if need_long_daily else 45)
-                    df_5m_raw = get_candles(fyers, fyers_symbol, "5", 7)
-                    df_5m = get_closed_5m_df(df_5m_raw)
-                    if df_5m.empty:
-                        df_5m = df_5m_raw
-                    df_15m = get_candles(fyers, fyers_symbol, "15", 7)
-
-                    tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-
-                    # 1. Intraday Smart Money Pre-Move (<=1% ओपन, आधीच मोठी मूव्ह नसलेले)
-                    if enable_smc_intraday and not df_d.empty and not df_5m.empty:
-                        smc_hit = detect_smart_money_intraday_pre_move(
-                            df_daily=df_d,
-                            df_5m=df_5m,
-                            max_open_gap_pct=max_open_gap_pct,
-                            max_already_moved_pct=max_already_moved_pct,
-                            min_vol_mult=pre_vol_mult,
-                            squeeze_pct=pre_squeeze_pct,
-                            min_rsi_5m=pre_min_rsi,
-                        )
-                        if smc_hit:
-                            smc_is_bull = smc_hit["Signal"].startswith("🟢")
-                            allow_smc = (
-                                bias_filter == "दोन्ही (Bullish & Bearish)"
-                                or (bias_filter == "फक्त Bullish" and smc_is_bull)
-                                or (bias_filter == "फक्त Bearish" and not smc_is_bull)
-                            )
-                            if allow_smc:
-                                smc_intraday_list.append({
-                                    "Trade_Type": "⚡ Intraday",
-                                    "Signal": smc_hit["Signal"],
-                                    "Stock": short_name,
-                                    "Group": src_tag,
-                                    "Sector": sector,
-                                    "Time": smc_hit["Time"],
-                                    "Open_Gap_%": smc_hit["Open_Gap_%"],
-                                    "Now_Chg_%": smc_hit["Now_Chg_%"],
-                                    "LTP": smc_hit["LTP"],
-                                    "VWAP": smc_hit["VWAP"],
-                                    "5m_Vol_x": smc_hit["5m_Vol_x"],
-                                    "Setup": smc_hit["Setup"],
-                                    "Chart": tv_url,
-                                })
-                                if notify_on_scan:
-                                    d_key = f"{short_name}|{'Bullish' if smc_is_bull else 'Bearish'}|SMC_Intraday"
-                                    t_html = (
-                                        f"<b>⚡ [INTRADAY] {smc_hit['Signal']}: {short_name}</b> ({src_tag})
-"
-                                        f"Type: <b>Intraday</b> | LTP: <b>₹{smc_hit['LTP']}</b> | Time: {smc_hit['Time']}
-"
-                                        f"Setup: {smc_hit['Setup']}
-<a href='{tv_url}'>Open Chart</a>"
-                                    )
-                                    a_row = {
-                                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                                        "trade_type": "⚡ Intraday",
-                                        "stock": short_name,
-                                        "bias": smc_hit["Signal"],
-                                        "ltp": smc_hit["LTP"],
-                                        "detail": smc_hit["Setup"],
-                                    }
-                                    if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[INTRADAY] {smc_hit['Signal']}: {short_name}", smc_hit["Setup"], a_row, sent_keys_set, alert_state):
-                                        sent_alerts_now += 1
-
-                    # 2. Intraday Pre-Momentum 5m
-                    if enable_pre_momentum and not df_5m.empty:
-                        p_hit = detect_pre_momentum_5m(
-                            df_5m=df_5m,
-                            df_daily=df_d,
-                            vol_mult=pre_vol_mult,
-                            squeeze_pct=pre_squeeze_pct,
-                            near_level_pct=pre_near_pct,
-                            min_rsi_5m=pre_min_rsi,
-                            require_vwap_ema=require_vwap_ema,
-                            require_orb_or_pdhl_vol=require_orb_or_pdhl_vol,
-                            max_open_gap_pct=max_open_gap_pct,
-                            max_already_moved_pct=max_already_moved_pct,
-                        )
-                        if p_hit:
-                            p_is_bull = p_hit["Signal"].startswith("🟢")
-                            allow_p = (
-                                bias_filter == "दोन्ही (Bullish & Bearish)"
-                                or (bias_filter == "फक्त Bullish" and p_is_bull)
-                                or (bias_filter == "फक्त Bearish" and not p_is_bull)
-                            )
-                            if allow_p:
-                                pre_mom_list.append({
-                                    "Trade_Type": "⚡ Intraday",
-                                    "Signal": p_hit["Signal"],
-                                    "Stock": short_name,
-                                    "Group": src_tag,
-                                    "Sector": sector,
-                                    "Time": p_hit["Time"],
-                                    "Open_Gap_%": p_hit["Open_Gap_%"],
-                                    "Now_Chg_%": p_hit["Now_Chg_%"],
-                                    "LTP": p_hit["LTP"],
-                                    "VWAP": p_hit["VWAP"],
-                                    "5m_Vol_x": p_hit["5m_Vol_x"],
-                                    "Range_%": p_hit["Range_%"],
-                                    "RSI_5m": p_hit["RSI_5m"],
-                                    "Setup": p_hit["Setup"],
-                                    "Chart": tv_url,
-                                })
-                                if notify_on_scan:
-                                    d_key = f"{short_name}|{'Bullish' if p_is_bull else 'Bearish'}|PreMom|{p_hit['Time']}"
-                                    t_html = (
-                                        f"<b>⚡ [INTRADAY] {p_hit['Signal']}: {short_name}</b> ({src_tag})
-"
-                                        f"Type: <b>Intraday</b> | LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}
-"
-                                        f"Setup: {p_hit['Setup']}
-<a href='{tv_url}'>Open Chart</a>"
-                                    )
-                                    a_row = {
-                                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                                        "trade_type": "⚡ Intraday",
-                                        "stock": short_name,
-                                        "bias": p_hit["Signal"],
-                                        "ltp": p_hit["LTP"],
-                                        "detail": p_hit["Setup"],
-                                    }
-                                    if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[INTRADAY] {p_hit['Signal']}: {short_name} ₹{p_hit['LTP']}", p_hit["Setup"], a_row, sent_keys_set, alert_state):
-                                        sent_alerts_now += 1
-
-                    # 3. Swing Trade: 1D Bullish Candlestick High Close + Pullback
-                    if enable_swing_pattern_pullback and not df_d.empty:
-                        sw_row = detect_swing_bullish_pattern_and_pullback(
-                            df_daily=df_d,
-                            min_vol_ratio=min_vol_ratio,
-                        )
-                        if sw_row:
-                            swing_pattern_list.append({
-                                "Trade_Type": "📈 Swing Trade",
-                                "Signal": sw_row["Signal"],
-                                "Stock": short_name,
-                                "Group": src_tag,
-                                "Sector": sector,
-                                "Close": sw_row["Close"],
-                                "Pattern_High": sw_row["Pattern_High"],
-                                "Day_Chg_%": sw_row["Day_Chg_%"],
-                                "1D_Pattern": sw_row["1D_Pattern"],
-                                "Pullback": sw_row["Pullback_Status"],
-                                "RSI_1D": sw_row["RSI_1D"],
-                                "Vol_x": sw_row["Vol_x"],
-                                "Setup": sw_row["Setup"],
-                                "Chart": tv_url,
-                            })
-                            if notify_on_scan:
-                                d_key = f"{short_name}|Swing1DPatternPullback|{sw_row['1D_Pattern']}"
-                                t_html = (
-                                    f"<b>📈 [SWING TRADE] {short_name}</b> ({src_tag})
-"
-                                    f"Type: <b>Swing Trade</b> | Close: <b>₹{sw_row['Close']}</b>
-"
-                                    f"Setup: {sw_row['Setup']}
-<a href='{tv_url}'>Open Chart</a>"
-                                )
-                                a_row = {
-                                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                                    "trade_type": "📈 Swing Trade",
-                                    "stock": short_name,
-                                    "bias": sw_row["Signal"],
-                                    "ltp": sw_row["Close"],
-                                    "detail": sw_row["Setup"],
-                                }
-                                if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[SWING TRADE] {short_name} ₹{sw_row['Close']}", sw_row["Setup"], a_row, sent_keys_set, alert_state):
-                                    sent_alerts_now += 1
-
-                    # 4. Swing Trade: 5-Rule Technical Setup
-                    if enable_n500_5rule and not df_d.empty:
-                        n_row = evaluate_nifty500_stock(
-                            symbol=fyers_symbol,
-                            df=df_d,
-                            min_price=min_price,
-                            max_price=max_price,
-                            min_vol_ratio=min_vol_ratio,
-                            min_turnover=min_turnover_cr * 1_00_00_000,
-                            support_tol=support_tol_pct / 100.0,
-                        )
-                        if n_row and not (exclude_bearish and str(n_row.get("News Sentiment", "")).startswith("🔴 Bearish")):
-                            n_row["Stock"] = short_name
-                            n_row["Group"] = src_tag
-                            five_rule_matches.append(n_row)
-                            if notify_on_scan:
-                                d_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
-                                det_s = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
-                                t_html = (
-                                    f"<b>🎯 [SWING TRADE - 5-Rule] {short_name}</b> ({src_tag})
-"
-                                    f"Type: <b>Swing Trade</b> | Close: <b>₹{n_row['Close']}</b> | {det_s}
-RSI: {n_row['RSI_Yest_to_Now']}
-<a href='{tv_url}'>Open Chart</a>"
-                                )
-                                a_row = {
-                                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
-                                    "trade_type": "📈 Swing Trade",
-                                    "stock": short_name,
-                                    "bias": "🎯 5-Rule Match",
-                                    "ltp": n_row["Close"],
-                                    "detail": det_s,
-                                }
-                                if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"[SWING TRADE] 5-Rule: {short_name} ₹{n_row['Close']}", det_s, a_row, sent_keys_set, alert_state):
-                                    sent_alerts_now += 1
-
-                    # 5. Intraday 1D Candlestick + 5m Confirmation
-                    if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
-                        bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
-                        if bias:
-                            is_bull = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bullish") and bias == "Bullish"
-                            is_bear = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bearish") and bias == "Bearish"
-                            if is_bull or is_bear:
-                                sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
-
-                                confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=True)
-                                if confirmed:
-                                    matches.append({
-                                        "Trade_Type": "⚡ Intraday",
-                                        "Signal": sig_label,
-                                        "Stock": short_name,
-                                        "Group": src_tag,
-                                        "Sector": sector,
-                                        "1D_Pattern": pattern_name,
-                                        "5m_Confirm_Time": trig_time,
-                                        "LTP": round(df_5m["close"].iloc[-1], 2),
-                                        "1D_Vol": f"{rel_vol}x",
-                                        "Chart": tv_url
-                                    })
-
-                                op_ok, op_info = check_first_15m_to_next_5m(df_15m, df_5m, bias)
-                                if op_ok:
-                                    row_item = {
-                                        "Trade_Type": "⚡ Intraday",
-                                        "Stock": short_name,
-                                        "Group": src_tag,
-                                        "Sector": sector,
-                                        "1D_Pattern": pattern_name,
-                                        "15m_to_5m_Close": op_info,
-                                        "LTP": round(df_5m["close"].iloc[-1], 2),
-                                        "1D_Vol": f"{rel_vol}x",
-                                        "Chart": tv_url
-                                    }
-                                    if bias == "Bullish":
-                                        bullish_15_to_5.append(row_item)
-                                    else:
-                                        bearish_15_to_5.append(row_item)
-
-                    if (idx + 1) % 10 == 0:
-                        time.sleep(0.15)
-                except Exception as e:
-                    if len(errors) < 5:
-                        errors.append(f"{short_name}: {e}")
-                progress.progress((idx + 1) / total)
-
-            alert_state["sent_keys"] = list(sent_keys_set)
-            save_alert_state(alert_state)
-            status_text.text("एकत्रित स्कॅनिंग पूर्ण झाले.")
-
-            if sent_alerts_now > 0:
-                st.success(f"📲 {sent_alerts_now} नवीन स्टॉक्सचे नोटिफिकेशन Telegram आणि मोबाईलवर पाठवले आहेत!")
-
-            if errors:
-                st.warning("काही स्टॉक्स स्कॅन करताना एरर आले:")
-                for err in errors:
+        if st_scan.get("errors"):
+            with st.expander("⚠️ स्कॅन दरम्यान आलेले एरर्स", expanded=False):
+                for err in st_scan["errors"]:
                     st.code(err)
 
-            if enable_smc_intraday:
-                st.subheader("🧠 [INTRADAY — सकाळी 9:45 पर्यंत] Smart Money Pre-Move स्टॉक्स (<=1% Open, मोठी मूव्ह होण्याआधी)")
-                if smc_intraday_list:
-                    df_smc = pd.DataFrame(smc_intraday_list).drop_duplicates(subset=["Stock", "Signal"])
-                    st.success(f"⚡ मोठी मूव्ह देण्याआधीचे {len(df_smc)} Intraday Smart Money स्टॉक्स सापडले!")
+        res_data = st_scan.get("results")
+        if not res_data:
+            return
+
+        smc_intraday_list = res_data.get("smc_intraday_list", [])
+        pre_mom_list = res_data.get("pre_mom_list", [])
+        swing_pattern_list = res_data.get("swing_pattern_list", [])
+        five_rule_matches = res_data.get("five_rule_matches", [])
+        matches = res_data.get("matches", [])
+        bullish_15_to_5 = res_data.get("bullish_15_to_5", [])
+        bearish_15_to_5 = res_data.get("bearish_15_to_5", [])
+
+        if enable_smc_intraday:
+            st.subheader("🧠 [INTRADAY — सकाळी 9:45 पर्यंत] Smart Money Pre-Move स्टॉक्स (<=1% Open, मोठी मूव्ह होण्याआधी)")
+            if smc_intraday_list:
+                df_smc = pd.DataFrame(smc_intraday_list).drop_duplicates(subset=["Stock", "Signal"])
+                st.success(f"⚡ मोठी मूव्ह देण्याआधीचे {len(df_smc)} Intraday Smart Money स्टॉक्स सापडले!")
+                st.dataframe(
+                    df_smc,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्या <=1% ओपन व Smart Money निकषानुसार कोणताही Intraday Pre-Move स्टॉक आढळला नाही.")
+            st.divider()
+
+        if enable_pre_momentum:
+            st.subheader("⚡ [INTRADAY — सकाळी 9:45 पर्यंत] Pre-Momentum स्टॉक्स (<=1% Open + VWAP/EMA + Squeeze + Vol)")
+            if pre_mom_list:
+                df_pre = pd.DataFrame(pre_mom_list).drop_duplicates(subset=["Stock", "Signal", "Time"])
+                st.success(f"🔥 पॅरामीटर्समध्ये बसणारे {len(df_pre)} Intraday Pre-Momentum स्टॉक्स सापडले!")
+                st.dataframe(
+                    df_pre,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्याच्या Intraday Pre-Momentum निकषांनुसार कोणताही स्टॉक आढळला नाही.")
+            st.divider()
+
+        if enable_swing_pattern_pullback:
+            st.subheader("📈 [SWING TRADE — दुपारी 3:00 ते 3:25] 1D Bullish Candlestick Pattern High Close & Pullback स्टॉक्स")
+            if swing_pattern_list:
+                df_sw = pd.DataFrame(swing_pattern_list).drop_duplicates(subset=["Stock"])
+                st.success(f"🎯 Swing Trade साठी योग्य {len(df_sw)} युनिक स्टॉक्स सापडले!")
+                st.dataframe(
+                    df_sw,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्या 1D Bullish Pattern High वर क्लोज किंवा Pullback देणारा स्टॉक आढळला नाही.")
+            st.divider()
+
+        if enable_n500_5rule:
+            st.subheader("🎯 [SWING TRADE — दुपारी 3:00 ते 3:25] 5-Rule Technical Setup स्टॉक्स (युनिक यादी)")
+            if five_rule_matches:
+                df_5r = pd.DataFrame(five_rule_matches).drop_duplicates(subset=["Stock"])
+                cols_5r = [
+                    "Trade_Type", "Stock", "Group", "Close", "Prev_High", "Support_EMA", "Yest_Pattern",
+                    "RSI_Yest_to_Now", "Vol_Spike_x", "Turnover_Cr", "News Sentiment", "Chart"
+                ]
+                df_5r = df_5r[[c for c in cols_5r if c in df_5r.columns]]
+                st.success(f"✅ पॅरामीटर्स पूर्ण करणारे {len(df_5r)} Swing Trade स्टॉक्स सापडले!")
+                st.dataframe(
+                    df_5r,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्याच्या 5-Rule पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
+            st.divider()
+
+        if enable_1d_5m_confirm:
+            st.subheader("⏱️ [INTRADAY] पहिल्या 15m कॅन्डल क्लोज नंतर पुढच्या 5m कॅन्डल क्लोज झालेले स्टॉक्स")
+            col_b, col_s = st.columns(2)
+
+            with col_b:
+                st.markdown("### 🟢 Bullish Intraday स्टॉक्सची यादी")
+                if bullish_15_to_5:
+                    df_b15 = pd.DataFrame(bullish_15_to_5).drop_duplicates(subset=["Stock"])
+                    st.success(f"एकूण {len(df_b15)} Bullish Intraday स्टॉक्स")
                     st.dataframe(
-                        df_smc,
+                        df_b15,
                         column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                         use_container_width=True,
                         hide_index=True
                     )
                 else:
-                    st.info("सध्या <=1% ओपन व Smart Money निकषानुसार कोणताही Intraday Pre-Move स्टॉक आढळला नाही.")
-                st.divider()
+                    st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
 
-            if enable_pre_momentum:
-                st.subheader("⚡ [INTRADAY — सकाळी 9:45 पर्यंत] Pre-Momentum स्टॉक्स (<=1% Open + VWAP/EMA + Squeeze + Vol)")
-                if pre_mom_list:
-                    df_pre = pd.DataFrame(pre_mom_list).drop_duplicates(subset=["Stock", "Signal", "Time"])
-                    st.success(f"🔥 पॅरामीटर्समध्ये बसणारे {len(df_pre)} Intraday Pre-Momentum स्टॉक्स सापडले!")
+            with col_s:
+                st.markdown("### 🔴 Bearish Intraday स्टॉक्सची यादी")
+                if bearish_15_to_5:
+                    df_s15 = pd.DataFrame(bearish_15_to_5).drop_duplicates(subset=["Stock"])
+                    st.error(f"एकूण {len(df_s15)} Bearish Intraday स्टॉक्स")
                     st.dataframe(
-                        df_pre,
+                        df_s15,
                         column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                         use_container_width=True,
                         hide_index=True
                     )
                 else:
-                    st.info("सध्याच्या Intraday Pre-Momentum निकषांनुसार कोणताही स्टॉक आढळला नाही.")
-                st.divider()
+                    st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
 
-            if enable_swing_pattern_pullback:
-                st.subheader("📈 [SWING TRADE — दुपारी 3:00 ते 3:25] 1D Bullish Candlestick Pattern High Close & Pullback स्टॉक्स")
-                if swing_pattern_list:
-                    df_sw = pd.DataFrame(swing_pattern_list).drop_duplicates(subset=["Stock"])
-                    st.success(f"🎯 Swing Trade साठी योग्य {len(df_sw)} युनिक स्टॉक्स सापडले!")
-                    st.dataframe(
-                        df_sw,
-                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                else:
-                    st.info("सध्या 1D Bullish Pattern High वर क्लोज किंवा Pullback देणारा स्टॉक आढळला नाही.")
-                st.divider()
+            st.divider()
+            st.subheader("🕯️ [INTRADAY] 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
+            if matches:
+                df_m15 = pd.DataFrame(matches).drop_duplicates(subset=["Stock", "Signal"])
+                st.success(f"🎉 एकूण {len(df_m15)} Intraday स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
+                st.dataframe(
+                    df_m15,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही.")
 
-            if enable_n500_5rule:
-                st.subheader("🎯 [SWING TRADE — दुपारी 3:00 ते 3:25] 5-Rule Technical Setup स्टॉक्स (युनिक यादी)")
-                if five_rule_matches:
-                    df_5r = pd.DataFrame(five_rule_matches).drop_duplicates(subset=["Stock"])
-                    cols_5r = [
-                        "Trade_Type", "Stock", "Group", "Close", "Prev_High", "Support_EMA", "Yest_Pattern",
-                        "RSI_Yest_to_Now", "Vol_Spike_x", "Turnover_Cr", "News Sentiment", "Chart"
-                    ]
-                    df_5r = df_5r[[c for c in cols_5r if c in df_5r.columns]]
-                    st.success(f"✅ पॅरामीटर्स पूर्ण करणारे {len(df_5r)} Swing Trade स्टॉक्स सापडले!")
-                    st.dataframe(
-                        df_5r,
-                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                else:
-                    st.info("सध्याच्या 5-Rule पॅरामीटर्सनुसार कोणताही स्टॉक जुळला नाही.")
-                st.divider()
-
-            if enable_1d_5m_confirm:
-                st.subheader("⏱️ [INTRADAY] पहिल्या 15m कॅन्डल क्लोज नंतर पुढच्या 5m कॅन्डल क्लोज झालेले स्टॉक्स")
-                col_b, col_s = st.columns(2)
-
-                with col_b:
-                    st.markdown("### 🟢 Bullish Intraday स्टॉक्सची यादी")
-                    if bullish_15_to_5:
-                        df_b15 = pd.DataFrame(bullish_15_to_5).drop_duplicates(subset=["Stock"])
-                        st.success(f"एकूण {len(df_b15)} Bullish Intraday स्टॉक्स")
-                        st.dataframe(
-                            df_b15,
-                            column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                            use_container_width=True,
-                            hide_index=True
-                        )
-                    else:
-                        st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
-
-                with col_s:
-                    st.markdown("### 🔴 Bearish Intraday स्टॉक्सची यादी")
-                    if bearish_15_to_5:
-                        df_s15 = pd.DataFrame(bearish_15_to_5).drop_duplicates(subset=["Stock"])
-                        st.error(f"एकूण {len(df_s15)} Bearish Intraday स्टॉक्स")
-                        st.dataframe(
-                            df_s15,
-                            column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                            use_container_width=True,
-                            hide_index=True
-                        )
-                    else:
-                        st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
-
-                st.divider()
-                st.subheader("🕯️ [INTRADAY] 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
-                if matches:
-                    df_m15 = pd.DataFrame(matches).drop_duplicates(subset=["Stock", "Signal"])
-                    st.success(f"🎉 एकूण {len(df_m15)} Intraday स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
-                    st.dataframe(
-                        df_m15,
-                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                else:
-                    st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही.")
+    render_screener_scan_results()
 
 # ==============================================================================
 # TAB 4: NEXT-DAY HIGH-IMPACT STOCK NEWS (MON–SUN)
@@ -2961,12 +3040,28 @@ with tab_news:
     with col_n3:
         min_impact_choice = st.selectbox("किमान Impact पातळी", ["सर्व (All)", "⚡ High & Very High Only", "🔥 Very High Only"])
 
-    if st.button("📰 पुढच्या दिवसाचे High-Impact News स्टॉक्स स्कॅन करा", type="primary"):
-        all_news_hits = []
-        progress_n = st.progress(0)
-        status_n = st.empty()
+    n_state = st.session_state["news_scan_state"]
+    if st.button("📰 पुढच्या दिवसाचे High-Impact News स्टॉक्स स्कॅन करा", type="primary", disabled=n_state.get("running", False)):
+        n_state["running"] = True
+        n_state["progress"] = 0.0
+        n_state["status"] = "बातम्यांचे विश्लेषण सुरू होत आहे..."
+        t_news = threading.Thread(
+            target=_run_news_scan_thread,
+            args=(n_state, list(merged_unique_list[:news_limit]), sentiment_choice, min_impact_choice),
+            daemon=True,
+        )
+        t_news.start()
 
-        market_news = fetch_stock_news("Indian Stock Market Nifty Sensex", days_window=7)
+    @st.fragment(run_every=2 if n_state.get("running", False) else None)
+    def render_news_results():
+        st_n = st.session_state["news_scan_state"]
+        if st_n.get("running", False):
+            st.progress(min(max(float(st_n.get("progress", 0.0)), 0.0), 1.0))
+            st.info(f"⏳ {st_n.get('status', 'स्कॅनिंग सुरू आहे...')}")
+        elif st_n.get("status"):
+            st.caption(st_n["status"])
+
+        market_news = st_n.get("market_news", [])
         if market_news:
             st.markdown("### 🌐 Broad Market & Global Cues (Next-Day Impact)")
             for mn in market_news[:6]:
@@ -2975,47 +3070,11 @@ with tab_news:
                 )
             st.divider()
 
-        target_stocks = merged_unique_list[:news_limit]
-        for idx, (_, short_name, sector, src_tag) in enumerate(target_stocks):
-            status_n.text(f"Analyzing Next-Day News Impact: {short_name} ({idx + 1}/{len(target_stocks)})")
-            news_items = fetch_stock_news(short_name, days_window=7)
-            if news_items:
-                impact_score, expected_move, catalyst_str, impact_level = evaluate_next_day_news_impact(news_items)
+        all_news_hits = st_n.get("hits")
+        if all_news_hits is None:
+            return
 
-                if sentiment_choice.startswith("🟢") and not expected_move.startswith("🟢"):
-                    progress_n.progress((idx + 1) / len(target_stocks))
-                    continue
-                if sentiment_choice.startswith("🔴") and not expected_move.startswith("🔴"):
-                    progress_n.progress((idx + 1) / len(target_stocks))
-                    continue
-                if min_impact_choice == "⚡ High & Very High Only" and impact_score < 7.0:
-                    progress_n.progress((idx + 1) / len(target_stocks))
-                    continue
-                if min_impact_choice == "🔥 Very High Only" and impact_score < 12.0:
-                    progress_n.progress((idx + 1) / len(target_stocks))
-                    continue
-
-                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-                all_news_hits.append({
-                    "Impact_Level": impact_level,
-                    "Impact_Score": impact_score,
-                    "Next_Day_Outlook": expected_move,
-                    "Stock": short_name,
-                    "Group": src_tag,
-                    "Sector": sector,
-                    "Key_Catalyst": catalyst_str,
-                    "Published_IST": news_items[0]["published"],
-                    "Source": news_items[0]["source"],
-                    "Top_Headline": news_items[0]["title"],
-                    "Read_Article": news_items[0]["eng_link"],
-                    "Chart": tv_url,
-                    "All_News": news_items,
-                })
-            progress_n.progress((idx + 1) / len(target_stocks))
-
-        status_n.text("पुढच्या दिवसाचे High-Impact News विश्लेषण पूर्ण झाले.")
         if all_news_hits:
-            all_news_hits.sort(key=lambda x: x["Impact_Score"], reverse=True)
             st.success(f"🎯 पुढच्या ट्रेडिंग दिवशी बातमीचा जास्त परिणाम होऊ शकणारे {len(all_news_hits)} स्टॉक्स सापडले!")
 
             top_watchlist = all_news_hits[:4]
@@ -3048,10 +3107,11 @@ with tab_news:
                 with st.expander(f"{item['Impact_Level']} ({item['Impact_Score']}) | {item['Next_Day_Outlook']} | {item['Stock']} ({item['Sector']})", expanded=False):
                     for n in item["All_News"]:
                         line_md = (
-                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  
-"
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
                             f"  👉 [Read Full Article (English)]({n['eng_link']})"
                         )
                         st.markdown(line_md)
         else:
             st.info("निवडलेल्या निकषांनुसार पुढच्या दिवसावर जास्त परिणाम करणारी बातमी आढळली नाही.")
+
+    render_news_results()
