@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -17,6 +18,7 @@ st.subheader("📊 Bharat Market")
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
 ALERT_STATE_FILE = "bg_alerts_state.json"
+WORKER_LOCK_FILE = "bg_worker.lock"
 DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
 BULLISH_WORDS = [
@@ -46,20 +48,37 @@ def load_store():
         "telegram_bot_token": st.secrets.get("TELEGRAM_BOT_TOKEN", "") if "TELEGRAM_BOT_TOKEN" in st.secrets else "",
         "telegram_chat_id": st.secrets.get("TELEGRAM_CHAT_ID", "") if "TELEGRAM_CHAT_ID" in st.secrets else "",
         "ntfy_topic": st.secrets.get("NTFY_TOPIC", "") if "NTFY_TOPIC" in st.secrets else "",
+        "bg_worker_enabled": True,
+        "bg_scan_full_day": True,
     }
     if os.path.exists(TOKEN_FILE):
         try:
             with open(TOKEN_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-                for k in ["client_id", "secret_key", "redirect_uri", "access_token", "token_date", "telegram_bot_token", "telegram_chat_id", "ntfy_topic"]:
-                    if saved.get(k):
+                for k in [
+                    "client_id", "secret_key", "redirect_uri", "access_token", "token_date",
+                    "telegram_bot_token", "telegram_chat_id", "ntfy_topic",
+                    "bg_worker_enabled", "bg_scan_full_day"
+                ]:
+                    if k in saved and saved[k] not in ("", None):
                         data[k] = saved[k]
         except Exception:
             pass
     return data
 
 
-def save_store(client_id, secret_key, redirect_uri, access_token, token_date, telegram_bot_token="", telegram_chat_id="", ntfy_topic=""):
+def save_store(
+    client_id,
+    secret_key,
+    redirect_uri,
+    access_token,
+    token_date,
+    telegram_bot_token="",
+    telegram_chat_id="",
+    ntfy_topic="",
+    bg_worker_enabled=True,
+    bg_scan_full_day=True,
+):
     with open(TOKEN_FILE, "w", encoding="utf-8") as f:
         json.dump({
             "client_id": client_id.strip(),
@@ -70,6 +89,8 @@ def save_store(client_id, secret_key, redirect_uri, access_token, token_date, te
             "telegram_bot_token": telegram_bot_token.strip(),
             "telegram_chat_id": telegram_chat_id.strip(),
             "ntfy_topic": ntfy_topic.strip(),
+            "bg_worker_enabled": bool(bg_worker_enabled),
+            "bg_scan_full_day": bool(bg_scan_full_day),
         }, f)
 
 
@@ -120,12 +141,15 @@ def send_mobile_push_alert(ntfy_topic, title, message):
 
 def load_alert_state():
     today_key = datetime.now(IST).strftime("%Y-%m-%d")
-    default_state = {"date": today_key, "sent_keys": [], "alerts": []}
+    default_state = {"date": today_key, "sent_keys": [], "alerts": [], "last_bg_run": ""}
     if os.path.exists(ALERT_STATE_FILE):
         try:
             with open(ALERT_STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if data.get("date") == today_key:
+                    data.setdefault("sent_keys", [])
+                    data.setdefault("alerts", [])
+                    data.setdefault("last_bg_run", "")
                     return data
         except Exception:
             pass
@@ -144,7 +168,7 @@ def dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg
     send_mobile_push_alert(ntfy_topic, push_title, push_body)
     sent_set.add(dedup_key)
     state["alerts"].insert(0, alert_row)
-    state["alerts"] = state["alerts"][:80]
+    state["alerts"] = state["alerts"][:120]
     return True
 
 
@@ -262,10 +286,12 @@ def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
             ("RELIANCE", "Oil & Gas"),
             ("TCS", "IT"),
             ("SBIN", "Financial Services"),
+            ("MPHASIS", "IT"),
+            ("RADICO", "Consumer Goods"),
         ]
 
     for raw_sym, sector in rows:
-        sym_clean = str(raw_sym).strip()
+        sym_clean = str(raw_sym).strip().upper()
         if not sym_clean:
             continue
         if sym_clean.startswith("NSE:") and sym_clean.endswith("-EQ"):
@@ -328,8 +354,18 @@ def get_candles(fyers, symbol, resolution, days_back):
     return pd.DataFrame()
 
 
-def fetch_fyers_history_df(fyers, symbol, resolution="D", days_back=280):
-    return get_candles(fyers, symbol, resolution, days_back)
+def get_closed_5m_df(df_5m):
+    """
+    चालू (अपूर्ण/running) 5m कॅन्डल वगळून फक्त पूर्ण बंद झालेल्या (closed) 5m कॅन्डल्स देतो.
+    त्यामुळे दर ५ मिनिटांनी अर्धवट कॅन्डलवर येणारे फॉल्स पॅटर्न थांबतात.
+    """
+    if df_5m is None or df_5m.empty or len(df_5m) < 3:
+        return pd.DataFrame()
+    now_ist = datetime.now(IST)
+    last_bar_start = df_5m["datetime"].iloc[-1]
+    if (now_ist - last_bar_start) < timedelta(minutes=5):
+        return df_5m.iloc[:-1].reset_index(drop=True)
+    return df_5m.reset_index(drop=True)
 
 
 def compute_rsi(series, period=14):
@@ -343,34 +379,72 @@ def compute_rsi(series, period=14):
     return rsi.fillna(50.0)
 
 
-def detect_candle_pattern_on_bar(c_prev, c_cur):
-    """Detects Bullish or Bearish candlestick pattern on a candle (c_cur) relative to c_prev."""
-    o0, cl0 = float(c_prev["open"]), float(c_prev["close"])
+def detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=None):
+    """
+    सुधारित आणि स्ट्रिक्ट Candlestick Pattern ओळख (फॉल्स पॅटर्न टाळण्यासाठी):
+    - किमान कॅन्डल रेंज तपासून छोट्या noise कॅन्डल्स वगळतो.
+    - Engulfing मध्ये पूर्ण बॉडी Engulfing तपासतो.
+    - Hammer / Shooting Star मध्ये बॉडी खूप लहान आणि विक किमान 2.2x व टोकाला क्लोज तपासतो.
+    """
+    o0, h0, l0, cl0 = float(c_prev["open"]), float(c_prev["high"]), float(c_prev["low"]), float(c_prev["close"])
     o1, h1, l1, cl1 = float(c_cur["open"]), float(c_cur["high"]), float(c_cur["low"]), float(c_cur["close"])
 
     total_range = h1 - l1
     if total_range <= 0:
         return None, None
 
+    if avg_range is not None and avg_range > 0 and total_range < avg_range * 0.75:
+        return None, None
+
     body = abs(cl1 - o1)
+    prev_body = abs(cl0 - o0)
     upper_wick = h1 - max(o1, cl1)
     lower_wick = min(o1, cl1) - l1
     body_ratio = body / total_range
+    close_pos = (cl1 - l1) / total_range  # 1.0 = High वर क्लोज, 0.0 = Low वर क्लोज
 
     # Bullish Patterns
-    if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.45):
+    if (
+        (cl0 < o0)
+        and (cl1 > o1)
+        and (o1 <= cl0)
+        and (cl1 >= o0)
+        and (body >= max(prev_body * 1.1, total_range * 0.55))
+        and (close_pos >= 0.72)
+    ):
         return "Bullish", "Bullish Engulfing"
-    if (lower_wick >= max(body * 1.8, total_range * 0.45)) and (upper_wick <= total_range * 0.25) and (cl1 >= o1):
+
+    if (
+        (body > 0)
+        and (lower_wick >= max(body * 2.2, total_range * 0.55))
+        and (upper_wick <= total_range * 0.15)
+        and (close_pos >= 0.75)
+    ):
         return "Bullish", "Hammer / Pin Bar"
-    if (cl1 > o1) and (body_ratio >= 0.72):
+
+    if (cl1 > o1) and (body_ratio >= 0.78) and (close_pos >= 0.85):
         return "Bullish", "Bullish Marubozu"
 
     # Bearish Patterns
-    if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.45):
+    if (
+        (cl0 > o0)
+        and (cl1 < o1)
+        and (o1 >= cl0)
+        and (cl1 <= o0)
+        and (body >= max(prev_body * 1.1, total_range * 0.55))
+        and (close_pos <= 0.28)
+    ):
         return "Bearish", "Bearish Engulfing"
-    if (upper_wick >= max(body * 1.8, total_range * 0.45)) and (lower_wick <= total_range * 0.25) and (cl1 <= o1):
+
+    if (
+        (body > 0)
+        and (upper_wick >= max(body * 2.2, total_range * 0.55))
+        and (lower_wick <= total_range * 0.15)
+        and (close_pos <= 0.25)
+    ):
         return "Bearish", "Shooting Star / Inverted Pin"
-    if (cl1 < o1) and (body_ratio >= 0.72):
+
+    if (cl1 < o1) and (body_ratio >= 0.78) and (close_pos <= 0.15):
         return "Bearish", "Bearish Marubozu"
 
     return None, None
@@ -387,14 +461,15 @@ def detect_index_level_events(
 ):
     """
     निफ्टी, बँकनिफ्टी आणि सेन्सेक्ससाठी:
-    १) मागील ५ दिवसांचे Open, High, Low, Close लेव्हल्स
-    २) Major Levels: राऊंड फिगर लेव्हल्स (उदा. 100/500 पॉइंट्स), Pivot Point / R1 / S1, तसेच OI Support 1 व Resistance 1
-    ३) ताज्या 5m कॅन्डलवर या लेव्हलला Support (बाउन्स), Resistance (रिजेक्शन), Breakout, Breakdown किंवा Bullish/Bearish Candlestick Pattern तपासतो.
+    १) फक्त पूर्ण बंद झालेल्या (Closed) 5m कॅन्डलवर तपासणी करतो (अर्धवट कॅन्डलचे फॉल्स अलर्ट बंद).
+    २) मागील दिवसांचे Open, High, Low, Close लेव्हल्स + Major Levels (Pivot, R1/S1, OI S&R, Round Levels).
+    ३) लेव्हल ब्रेकआऊट/ब्रेकडाऊन किंवा लेव्हलजवळील अचूक कॅन्डलस्टिक पॅटर्नवर अलर्ट देतो.
     """
     df_d = get_candles(fyers, index_symbol, "D", 20)
-    df_5m = get_candles(fyers, index_symbol, "5", 5)
+    df_5m_raw = get_candles(fyers, index_symbol, "5", 5)
+    df_5m = get_closed_5m_df(df_5m_raw)
 
-    if df_d.empty or df_5m.empty or len(df_5m) < 5:
+    if df_d.empty or df_5m.empty or len(df_5m) < 12:
         return []
 
     last_5m_date = df_5m["datetime"].dt.date.iloc[-1]
@@ -404,7 +479,6 @@ def detect_index_level_events(
 
     levels = []
 
-    # १) मागील प्रत्येक दिवसाचे Open, High, Low, Close लेव्हल्स
     for _, row in prev_daily.iterrows():
         d_str = row["datetime"].strftime("%d-%b")
         levels.append((f"{d_str} High", round(float(row["high"]), 2)))
@@ -412,7 +486,6 @@ def detect_index_level_events(
         levels.append((f"{d_str} Close", round(float(row["close"]), 2)))
         levels.append((f"{d_str} Open", round(float(row["open"]), 2)))
 
-    # २) Major Levels: Previous Day Classic Pivot, R1, S1, R2, S2
     if not prev_daily.empty:
         y_row = prev_daily.iloc[-1]
         yh, yl, yc = float(y_row["high"]), float(y_row["low"]), float(y_row["close"])
@@ -429,7 +502,6 @@ def detect_index_level_events(
             ("Major Support S2", round(s2, 2)),
         ])
 
-    # ३) Major OI Support & Resistance (जर उपलब्ध असतील तर)
     if oi_summary:
         if oi_summary.get("resistance_1"):
             levels.append(("Major OI Resistance 1", round(float(oi_summary["resistance_1"]), 2)))
@@ -438,6 +510,7 @@ def detect_index_level_events(
 
     c_prev = df_5m.iloc[-2]
     c_cur = df_5m.iloc[-1]
+    recent_ranges = (df_5m["high"].iloc[-11:-1] - df_5m["low"].iloc[-11:-1]).mean()
 
     cur_open = float(c_cur["open"])
     cur_high = float(c_cur["high"])
@@ -446,23 +519,20 @@ def detect_index_level_events(
     prev_close = float(c_prev["close"])
     bar_time = c_cur["datetime"].strftime("%d-%b %H:%M")
 
-    # ४) Psychological Round Major Levels (उदा. 24500, 52000, 81000)
     nearest_round = round(cur_close / round_step) * round_step
     for step_mult in (-1, 0, 1):
         rlvl = float(nearest_round + step_mult * round_step)
         if rlvl > 0:
             levels.append((f"Major Round Level ({int(rlvl)})", rlvl))
 
-    pat_bias, pat_name = detect_candle_pattern_on_bar(c_prev, c_cur)
+    pat_bias, pat_name = detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=recent_ranges)
 
-    # समान किंमतीच्या जवळच्या लेव्हल्स एकत्र करणे जेणेकरून डुप्लिकेट अलर्ट टाळता येतील
     dedup_levels = []
     seen_vals = []
     for lbl, val in levels:
-        if any(abs(val - sv) / max(sv, 1.0) * 100.0 <= 0.02 for sv in seen_vals):
-            # जर त्याच किमतीवर दुसरे नाव असेल तर आधीच्या नावात जोडा
+        if any(abs(val - sv) / max(sv, 1.0) * 100.0 <= 0.03 for sv in seen_vals):
             for idx_l, (old_lbl, old_val) in enumerate(dedup_levels):
-                if abs(val - old_val) / max(old_val, 1.0) * 100.0 <= 0.02:
+                if abs(val - old_val) / max(old_val, 1.0) * 100.0 <= 0.03:
                     if lbl not in old_lbl:
                         dedup_levels[idx_l] = (f"{old_lbl} / {lbl}", old_val)
                     break
@@ -476,16 +546,12 @@ def detect_index_level_events(
             continue
         tol_pts = lvl * (tol_pct / 100.0)
 
-        # A) Breakout (लेव्हलच्या खाली क्लोज होता आणि आता लेव्हलच्या वर क्लोज दिला)
-        is_breakout = (prev_close <= lvl) and (cur_close > lvl + tol_pts * 0.15) and (cur_close > cur_open)
-        # B) Breakdown (लेव्हलच्या वर क्लोज होता आणि आता लेव्हलच्या खाली क्लोज दिला)
-        is_breakdown = (prev_close >= lvl) and (cur_close < lvl - tol_pts * 0.15) and (cur_close < cur_open)
-        # C) Support Bounce (कॅन्डलचा Low लेव्हलला स्पर्श/जवळ आला आणि Close लेव्हलच्या वर राहिला)
-        is_support = (abs(cur_low - lvl) <= tol_pts) and (cur_close >= lvl) and (cur_close >= cur_open)
-        # D) Resistance Rejection (कॅन्डलचा High लेव्हलला स्पर्श/जवळ गेला आणि Close लेव्हलच्या खाली राहिला)
-        is_resistance = (abs(cur_high - lvl) <= tol_pts) and (cur_close <= lvl) and (cur_close <= cur_open)
-        # E) लेव्हलजवळ Bullish किंवा Bearish Candlestick Pattern
-        at_level = (abs(cur_low - lvl) <= tol_pts) or (abs(cur_high - lvl) <= tol_pts) or (abs(cur_close - lvl) <= tol_pts)
+        is_breakout = (prev_close <= lvl) and (cur_close > lvl + tol_pts * 0.25) and (cur_close > cur_open)
+        is_breakdown = (prev_close >= lvl) and (cur_close < lvl - tol_pts * 0.25) and (cur_close < cur_open)
+        is_support = (abs(cur_low - lvl) <= tol_pts) and (cur_close > lvl) and (cur_close > cur_open)
+        is_resistance = (abs(cur_high - lvl) <= tol_pts) and (cur_close < lvl) and (cur_close < cur_open)
+
+        at_level = (abs(cur_low - lvl) <= tol_pts) or (abs(cur_high - lvl) <= tol_pts)
         has_pattern_at_level = at_level and (pat_name is not None)
 
         action_tags = []
@@ -504,9 +570,10 @@ def detect_index_level_events(
             action_tags.append("🧱 Resistance Rejection")
             signal_dir = "🔴 Bearish"
         if has_pattern_at_level:
-            action_tags.append(f"🕯️ {pat_name}")
-            if signal_dir is None:
-                signal_dir = "🟢 Bullish" if pat_bias == "Bullish" else "🔴 Bearish"
+            if (signal_dir == "🟢 Bullish" and pat_bias == "Bullish") or (signal_dir == "🔴 Bearish" and pat_bias == "Bearish") or (signal_dir is None):
+                action_tags.append(f"🕯️ {pat_name}")
+                if signal_dir is None:
+                    signal_dir = "🟢 Bullish" if pat_bias == "Bullish" else "🔴 Bearish"
 
         if action_tags and signal_dir:
             events.append({
@@ -623,6 +690,77 @@ def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
         return summary, None
     except Exception as e:
         return None, str(e)
+
+
+def detect_intraday_big_movers(df_daily, df_5m, min_move_pct=2.5, min_vol_ratio=1.1):
+    """
+    Mphasis (+4.15%) आणि Radico Khaitan (-4.53%) सारखे मोठे इंट्रा-डे मूव्हर्स पकडण्यासाठी:
+    - मागील दिवसाच्या Close पेक्षा आजची हालचाल >= min_move_pct% (Bullish किंवा Bearish)
+    - आजच्या दिवसाच्या High/Low जवळ होल्ड किंवा व्हॉल्यूम स्पाइक असल्यास त्वरित सिग्नल देतो.
+    """
+    if df_daily is None or df_daily.empty or len(df_daily) < 22 or df_5m is None or df_5m.empty:
+        return None
+
+    last_date = df_5m["datetime"].dt.date.iloc[-1]
+    prev_d = df_daily[df_daily["datetime"].dt.date < last_date]
+    if prev_d.empty:
+        prev_d = df_daily.iloc[:-1]
+    if prev_d.empty:
+        return None
+
+    prev_close = float(prev_d["close"].iloc[-1])
+    prev_high = float(prev_d["high"].iloc[-1])
+    prev_low = float(prev_d["low"].iloc[-1])
+    if prev_close <= 0:
+        return None
+
+    day_5m = df_5m[df_5m["datetime"].dt.date == last_date]
+    if day_5m.empty:
+        return None
+
+    ltp = float(day_5m["close"].iloc[-1])
+    day_open = float(day_5m["open"].iloc[0])
+    day_high = float(day_5m["high"].max())
+    day_low = float(day_5m["low"].min())
+    chg_pct = ((ltp - prev_close) / prev_close) * 100.0
+
+    # इंट्रा-डे वेळेनुसार अपेक्षित व्हॉल्यूम गुणोत्तर (दुपारी २ वाजता पूर्ण दिवसाचा १.३x व्हॉल्यूम नसला तरी चालेल)
+    avg_daily_vol = float(prev_d["volume"].tail(20).mean())
+    today_cum_vol = float(day_5m["volume"].sum())
+    bars_elapsed = max(len(day_5m), 1)
+    day_fraction = min(max(bars_elapsed / 75.0, 0.15), 1.0)
+    expected_vol_so_far = avg_daily_vol * day_fraction
+    pace_vol_ratio = round(today_cum_vol / expected_vol_so_far, 2) if expected_vol_so_far > 0 else 1.0
+
+    if abs(chg_pct) < min_move_pct or pace_vol_ratio < min_vol_ratio:
+        return None
+
+    day_range = day_high - day_low
+    close_strength = ((ltp - day_low) / day_range) if day_range > 0 else 0.5
+
+    if chg_pct >= min_move_pct and ltp > day_open and close_strength >= 0.65:
+        tag = "PDH Breakout + Strong Rally" if ltp > prev_high else "Strong Intraday Bullish Move"
+        return {
+            "Signal": "🟢 Big Mover Bullish",
+            "Time": day_5m["datetime"].iloc[-1].strftime("%H:%M"),
+            "LTP": round(ltp, 2),
+            "Chg_%": round(chg_pct, 2),
+            "Pace_Vol_x": pace_vol_ratio,
+            "Setup": f"+{round(chg_pct, 2)}% | {tag} | Pace Vol {pace_vol_ratio}x",
+        }
+
+    if chg_pct <= -min_move_pct and ltp < day_open and close_strength <= 0.35:
+        tag = "PDL Breakdown + Sharp Fall" if ltp < prev_low else "Strong Intraday Bearish Move"
+        return {
+            "Signal": "🔴 Big Mover Bearish",
+            "Time": day_5m["datetime"].iloc[-1].strftime("%H:%M"),
+            "LTP": round(ltp, 2),
+            "Chg_%": round(chg_pct, 2),
+            "Pace_Vol_x": pace_vol_ratio,
+            "Setup": f"{round(chg_pct, 2)}% | {tag} | Pace Vol {pace_vol_ratio}x",
+        }
+
+    return None
 
 
 def evaluate_nifty500_stock(
@@ -973,6 +1111,53 @@ def detect_pre_momentum_5m(
     return None
 
 
+def run_index_background_alerts(fyers, tg_token, tg_chat_id, ntfy_topic, state, sent_set):
+    """बॅकग्राउंड थ्रेडमधून इंडेक्स लेव्हल आणि पॅटर्न अलर्ट तपासतो."""
+    indices_config = [
+        ("NIFTY 50", "NSE:NIFTY50-INDEX", 100),
+        ("BANKNIFTY", "NSE:NIFTYBANK-INDEX", 500),
+        ("SENSEX", "BSE:SENSEX-INDEX", 500),
+    ]
+    cnt = 0
+    for label, sym, r_step in indices_config:
+        try:
+            summary, _ = fetch_index_oi_sr(fyers, sym, strike_count=12)
+            ev_list = detect_index_level_events(
+                fyers=fyers,
+                index_label=label,
+                index_symbol=sym,
+                oi_summary=summary,
+                lookback_days=5,
+                tol_pct=0.12,
+                round_step=r_step,
+            )
+            for ev in ev_list:
+                d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
+                tg_msg = (
+                    f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>
+"
+                    f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}
+"
+                    f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})
+"
+                    f"Trigger: {ev['Action_&_Pattern']}"
+                )
+                p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
+                p_body = f"Spot {ev['Spot_Close']} | {ev['Action_&_Pattern']} ({ev['Time']})"
+                a_row = {
+                    "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                    "stock": ev["Index"],
+                    "bias": ev["Signal"],
+                    "ltp": ev["Spot_Close"],
+                    "detail": f"{ev['Level_Name']} ({ev['Level_Price']}) — {ev['Action_&_Pattern']}",
+                }
+                if dispatch_unique_notification(d_key, tg_token, tg_chat_id, ntfy_topic, tg_msg, p_title, p_body, a_row, sent_set, state):
+                    cnt += 1
+        except Exception:
+            pass
+    return cnt
+
+
 def run_background_alert_cycle(
     stock_universe,
     cid,
@@ -980,15 +1165,17 @@ def run_background_alert_cycle(
     tg_token,
     tg_chat_id,
     ntfy_topic,
-    min_vol_mult=1.3,
-    enable_1d_5m_confirm=False,
+    min_vol_mult=1.15,
+    enable_big_movers=True,
+    big_mover_pct=2.5,
+    enable_1d_5m_confirm=True,
     enable_pre_momentum=True,
     pre_vol_mult=1.5,
     pre_squeeze_pct=1.2,
     pre_near_pct=0.45,
     pre_min_rsi=52.0,
     require_vwap_ema=True,
-    require_orb_or_pdhl_vol=True,
+    require_orb_or_pdhl_vol=False,
     enable_n500_5rule=True,
     n500_min_price=50.0,
     n500_max_price=50000.0,
@@ -996,6 +1183,7 @@ def run_background_alert_cycle(
     n500_min_turnover=5_00_00_000,
     n500_support_tol=0.02,
     n500_exclude_bearish=True,
+    include_indices=True,
 ):
     if not cid or not token:
         return 0, "Fyers API / Token उपलब्ध नाही."
@@ -1005,16 +1193,50 @@ def run_background_alert_cycle(
     sent_set = set(state.get("sent_keys", []))
     new_count = 0
 
-    for item in stock_universe:
+    if include_indices:
+        new_count += run_index_background_alerts(fyers, tg_token, tg_chat_id, ntfy_topic, state, sent_set)
+
+    for idx_u, item in enumerate(stock_universe):
         fyers_symbol, short_name, sector = item[0], item[1], item[2]
         try:
             df_d = get_candles(fyers, fyers_symbol, "D", 320 if enable_n500_5rule else 45)
-            df_5m = get_candles(fyers, fyers_symbol, "5", 7)
+            df_5m_raw = get_candles(fyers, fyers_symbol, "5", 7)
+            df_5m = get_closed_5m_df(df_5m_raw)
+            if df_5m.empty:
+                df_5m = df_5m_raw
             df_15m = get_candles(fyers, fyers_symbol, "15", 7)
 
             tv_link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
             ltp = round(float(df_5m["close"].iloc[-1]), 2) if not df_5m.empty else 0.0
 
+            # 1) Intraday Big Movers (उदा. Mphasis +4%, Radico -4.5%)
+            if enable_big_movers and not df_d.empty and not df_5m.empty:
+                bm_hit = detect_intraday_big_movers(df_d, df_5m, min_move_pct=big_mover_pct, min_vol_ratio=1.0)
+                if bm_hit:
+                    bm_bias = "Bullish" if bm_hit["Signal"].startswith("🟢") else "Bearish"
+                    dedup_key = f"{short_name}|{bm_bias}|BigMover"
+                    tg_text = (
+                        f"<b>🔥 {bm_hit['Signal']}: {short_name}</b> ({sector})
+"
+                        f"LTP: <b>₹{bm_hit['LTP']}</b> ({bm_hit['Chg_%']:+}%) | Time: {bm_hit['Time']}
+"
+                        f"Setup: {bm_hit['Setup']}
+"
+                        f"<a href='{tv_link}'>Open Chart</a>"
+                    )
+                    push_title = f"{bm_hit['Signal']}: {short_name} ({bm_hit['Chg_%']:+}%)"
+                    push_body = f"₹{bm_hit['LTP']} | {bm_hit['Setup']}"
+                    alert_row = {
+                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                        "stock": short_name,
+                        "bias": bm_hit["Signal"],
+                        "ltp": bm_hit["LTP"],
+                        "detail": bm_hit["Setup"],
+                    }
+                    if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
+                        new_count += 1
+
+            # 2) Pre-Momentum Setup (5m Closed Candle)
             if enable_pre_momentum and not df_5m.empty:
                 pre_hit = detect_pre_momentum_5m(
                     df_5m=df_5m,
@@ -1030,9 +1252,12 @@ def run_background_alert_cycle(
                     p_bias = "Bullish" if pre_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{p_bias}|PreMom|{pre_hit['Time']}"
                     tg_text = (
-                        f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})\n"
-                        f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
-                        f"Setup: {pre_hit['Setup']}\n"
+                        f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})
+"
+                        f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}
+"
+                        f"Setup: {pre_hit['Setup']}
+"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"{pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
@@ -1047,6 +1272,7 @@ def run_background_alert_cycle(
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
 
+            # 3) 1D Candlestick + 5m Confirmation
             if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                 bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                 if bias:
@@ -1058,9 +1284,12 @@ def run_background_alert_cycle(
                         dedup_key = f"{short_name}|{bias}|{tag_type}|{trig_time or op_info}"
                         detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
                         tg_text = (
-                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})\n"
-                            f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
-                            f"Pattern: {pattern_name} | {detail_str}\n"
+                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})
+"
+                            f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>
+"
+                            f"Pattern: {pattern_name} | {detail_str}
+"
                             f"<a href='{tv_link}'>Open Chart</a>"
                         )
                         push_title = f"{'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
@@ -1075,6 +1304,7 @@ def run_background_alert_cycle(
                         if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                             new_count += 1
 
+            # 4) 5-Rule Technical Setup
             if enable_n500_5rule and not df_d.empty:
                 n_row = evaluate_nifty500_stock(
                     symbol=fyers_symbol,
@@ -1089,9 +1319,12 @@ def run_background_alert_cycle(
                     dedup_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
                     detail_str = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
                     tg_text = (
-                        f"<b>🎯 5-Rule Setup Match: {short_name}</b> ({sector})\n"
-                        f"Close: <b>₹{n_row['Close']}</b> | {detail_str}\n"
-                        f"RSI: {n_row['RSI_Yest_to_Now']}\n"
+                        f"<b>🎯 5-Rule Setup Match: {short_name}</b> ({sector})
+"
+                        f"Close: <b>₹{n_row['Close']}</b> | {detail_str}
+"
+                        f"RSI: {n_row['RSI_Yest_to_Now']}
+"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"SETUP MATCH: {short_name} ₹{n_row['Close']}"
@@ -1105,12 +1338,71 @@ def run_background_alert_cycle(
                     }
                     if dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg_text, push_title, push_body, alert_row, sent_set, state):
                         new_count += 1
+
+            if (idx_u + 1) % 15 == 0:
+                time.sleep(0.1)
         except Exception:
             pass
 
     state["sent_keys"] = list(sent_set)
+    state["last_bg_run"] = datetime.now(IST).strftime("%d-%b-%Y %I:%M:%S %p IST")
     save_alert_state(state)
     return new_count, "OK"
+
+
+def _server_background_worker(universe_snapshot):
+    """
+    ब्राउझर/मोबाईल स्क्रीन बंद असली तरी सर्व्हर प्रोसेस चालू असेपर्यंत
+    संपूर्ण मार्केट वेळेत (9:16 AM ते 3:30 PM IST) दर 5 मिनिटांनी ऑटो-स्कॅन करून
+    Telegram आणि ntfy मोबाईल पुश नोटिफिकेशन पाठवणारा स्वतंत्र बॅकग्राउंड थ्रेड.
+    """
+    while True:
+        try:
+            now_ist = datetime.now(IST)
+            st_cfg = load_store()
+            today_d = now_ist.strftime("%Y-%m-%d")
+            token_ok = bool(st_cfg.get("access_token")) and (st_cfg.get("token_date") == today_d)
+            worker_on = bool(st_cfg.get("bg_worker_enabled", True))
+            full_day_on = bool(st_cfg.get("bg_scan_full_day", True))
+
+            if full_day_on:
+                in_market = (now_ist.weekday() < 5) and (dt_time(9, 16) <= now_ist.time() <= dt_time(15, 31))
+            else:
+                in_market = (now_ist.weekday() < 5) and (dt_time(9, 20) <= now_ist.time() <= dt_time(9, 46))
+
+            if worker_on and token_ok and in_market:
+                run_background_alert_cycle(
+                    stock_universe=universe_snapshot,
+                    cid=st_cfg.get("client_id", "").strip(),
+                    token=st_cfg.get("access_token", "").strip(),
+                    tg_token=st_cfg.get("telegram_bot_token", "").strip(),
+                    tg_chat_id=st_cfg.get("telegram_chat_id", "").strip(),
+                    ntfy_topic=st_cfg.get("ntfy_topic", "").strip(),
+                    min_vol_mult=1.15,
+                    enable_big_movers=True,
+                    big_mover_pct=2.5,
+                    enable_1d_5m_confirm=True,
+                    enable_pre_momentum=True,
+                    require_orb_or_pdhl_vol=False,
+                    enable_n500_5rule=True,
+                    include_indices=True,
+                )
+        except Exception:
+            pass
+
+        # पुढच्या 5-मिनिटांच्या कँडल क्लोजपर्यंत (उदा. 9:20:05, 9:25:05...) थांबतो
+        now_sec = datetime.now(IST)
+        sleep_secs = 300 - ((now_sec.minute % 5) * 60 + now_sec.second) + 5
+        if sleep_secs < 15:
+            sleep_secs += 300
+        time.sleep(sleep_secs)
+
+
+@st.cache_resource
+def start_persistent_bg_worker(universe_tuple):
+    t = threading.Thread(target=_server_background_worker, args=(list(universe_tuple),), daemon=True)
+    t.start()
+    return True
 
 
 store = load_store()
@@ -1130,7 +1422,8 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
     if st.button("💾 API माहिती सेव्ह करा"):
         save_store(
             client_id, secret_key, redirect_uri, store["access_token"], store["token_date"],
-            store.get("telegram_bot_token", ""), store.get("telegram_chat_id", ""), store.get("ntfy_topic", "")
+            store.get("telegram_bot_token", ""), store.get("telegram_chat_id", ""), store.get("ntfy_topic", ""),
+            store.get("bg_worker_enabled", True), store.get("bg_scan_full_day", True)
         )
         st.success("API माहिती सेव्ह झाली!")
         st.rerun()
@@ -1161,7 +1454,8 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
                     if new_token:
                         save_store(
                             client_id, secret_key, redirect_uri, new_token, today_str,
-                            store.get("telegram_bot_token", ""), store.get("telegram_chat_id", ""), store.get("ntfy_topic", "")
+                            store.get("telegram_bot_token", ""), store.get("telegram_chat_id", ""), store.get("ntfy_topic", ""),
+                            store.get("bg_worker_enabled", True), store.get("bg_scan_full_day", True)
                         )
                         st.success("🎉 Access Token यशस्वीरित्या तयार होऊन सेव्ह झाला आहे!")
                         st.rerun()
@@ -1173,11 +1467,16 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
         st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
 
 
-with st.expander("📲 Background Mobile & Telegram Notification Settings (स्क्रीनवर नसतानाही अलर्ट)", expanded=False):
-    st.caption("तुम्ही दुसरे अ‍ॅप्स वापरत असताना किंवा स्क्रीन बंद असतानाही नवीन अलर्ट Telegram आणि मोबाईल नोटिफिकेशन विंडोमध्ये (ntfy) येण्यासाठी खालील माहिती सेव्ह करा.")
+with st.expander("📲 Background Mobile & Telegram Notification Settings (स्क्रीन बंद असतानाही अलर्ट)", expanded=False):
+    st.caption(
+        "तुम्ही अ‍ॅप बंद केले किंवा मोबाईलची स्क्रीन लॉक असली तरी सर्व्हरवरील बॅकग्राउंड वर्कर दर ५ मिनिटांनी इंडेक्स व स्टॉक्स स्कॅन करून "
+        "Telegram आणि ntfy मोबाईल नोटिफिकेशन पाठवेल."
+    )
     tg_token_in = st.text_input("Telegram Bot Token", value=store.get("telegram_bot_token", ""), type="password")
     tg_chat_in = st.text_input("Telegram Chat ID", value=store.get("telegram_chat_id", ""))
     ntfy_topic_in = st.text_input("Mobile Notification Topic (ntfy.sh topic name, उदा. bharat-market-nitin)", value=store.get("ntfy_topic", ""))
+    bg_worker_in = st.checkbox("🤖 सर्व्हर बॅकग्राउंड ऑटो-स्कॅनर चालू ठेवा (Screen Off / App Closed असतानाही)", value=bool(store.get("bg_worker_enabled", True)))
+    bg_fullday_in = st.checkbox("🕒 संपूर्ण मार्केट वेळेत (9:16 AM ते 3:30 PM) बॅकग्राउंड स्कॅन चालू ठेवा", value=bool(store.get("bg_scan_full_day", True)))
 
     col_n_btn1, col_n_btn2 = st.columns(2)
     with col_n_btn1:
@@ -1185,7 +1484,8 @@ with st.expander("📲 Background Mobile & Telegram Notification Settings (स�
             save_store(
                 store["client_id"], store["secret_key"], store["redirect_uri"],
                 store["access_token"], store["token_date"],
-                tg_token_in, tg_chat_in, ntfy_topic_in
+                tg_token_in, tg_chat_in, ntfy_topic_in,
+                bg_worker_in, bg_fullday_in
             )
             st.success("Notification सेटिंग्ज सेव्ह झाली!")
             st.rerun()
@@ -1200,7 +1500,16 @@ fno_list = load_stock_universe("fno_stocks.csv")
 n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
 n500_list = load_stock_universe(n500_csv)
 merged_unique_list = build_deduplicated_combined_universe(fno_list, n500_list)
-st.caption(f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}")
+
+# सर्व्हरवरील पर्सिस्टंट बॅकग्राउंड वर्कर सुरू करणे (स्क्रीन बंद असली तरी चालत राहतो)
+start_persistent_bg_worker(tuple(merged_unique_list))
+cur_alert_st = load_alert_state()
+last_bg_info = cur_alert_st.get("last_bg_run") or "प्रतीक्षेत (मार्केट वेळेत दर ५ मिनिटांनी चालतो)"
+st.caption(
+    f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}  
+"
+    f"🤖 Background Worker स्थिती: **{'सक्रिय (Screen Off मध्येही चालू)' if store.get('bg_worker_enabled', True) else 'बंद'}** | शेवटचा बॅकग्राउंड स्कॅन: **{last_bg_info}**"
+)
 
 tab_indices, tab_combined_screener, tab_news = st.tabs([
     "📈 Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
@@ -1214,8 +1523,8 @@ tab_indices, tab_combined_screener, tab_news = st.tabs([
 with tab_indices:
     st.subheader("📈 Nifty 50, BankNifty & Sensex — OI Support/Resistance व Level Breakout/Pattern Alerts")
     st.caption(
-        "मागील दिवसांचे Open, High, Low, Close लेव्हल्स तसेच Major Levels (Pivot, R1/S1, OI S&R, Round Levels) वर "
-        "Support, Resistance, Breakout, Breakdown किंवा Bullish/Bearish Candlestick Pattern बनल्यास लगेच अलर्ट मिळतो."
+        "फक्त पूर्ण बंद झालेल्या (Closed) 5m कॅन्डलवर मागील दिवसांचे OHLC व Major Levels (Pivot, R1/S1, OI S&R, Round Levels) "
+        "तपासले जातात, ज्यामुळे दर ५ मिनिटांनी येणारे फॉल्स पॅटर्न थांबतात."
     )
 
     col_oi1, col_oi2, col_oi3 = st.columns([2, 1, 1])
@@ -1248,7 +1557,7 @@ with tab_indices:
             st.warning("⚠️ Live डेटा मिळवण्यासाठी कृपया वर जाऊन Fyers Access Token जनरेट करा.")
             return
 
-        st.info(f"🕒 शेवटचा अपडेट: **{now_label}** (दर ५ मिनिटांनी ऑटो-अपडेट)")
+        st.info(f"🕒 शेवटचा अपडेट: **{now_label}** (फक्त Closed 5m Candle वर आधारित)")
         fyers_oi = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
 
         indices_config = [
@@ -1274,11 +1583,13 @@ with tab_indices:
                 else:
                     st.metric(label="Spot LTP", value=f"{summary['spot']:,.2f}", delta=summary["trend"])
                     res_msg = (
-                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  \n"
+                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  
+"
                         f"(CE Chg OI: {summary['res1_chg_oi']:+,} | R2: {int(summary['resistance_2']):,})"
                     )
                     sup_msg = (
-                        f"🟢 **Support 1:** {int(summary['support_1']):,}  \n"
+                        f"🟢 **Support 1:** {int(summary['support_1']):,}  
+"
                         f"(PE Chg OI: {summary['sup1_chg_oi']:+,} | S2: {int(summary['support_2']):,})"
                     )
                     st.error(res_msg)
@@ -1286,7 +1597,6 @@ with tab_indices:
                     st.caption(f"Chg OI PCR: **{summary['pcr_chg']}** | Total CE Chg: {summary['total_ce_chg']:+,} | PE Chg: {summary['total_pe_chg']:+,}")
                     detailed_tables[label] = summary["df_oc"]
 
-                # इंडेक्स लेव्हल व कॅन्डलस्टिक पॅटर्न तपासणी
                 ev_list = detect_index_level_events(
                     fyers=fyers_oi,
                     index_label=label,
@@ -1301,9 +1611,12 @@ with tab_indices:
                     if send_idx_push:
                         d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
                         tg_msg = (
-                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>\n"
-                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}\n"
-                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})\n"
+                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>
+"
+                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}
+"
+                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})
+"
                             f"Trigger: {ev['Action_&_Pattern']}"
                         )
                         p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
@@ -1348,14 +1661,16 @@ with tab_indices:
 # ==============================================================================
 with tab_combined_screener:
     st.subheader("⚡🎯 एकत्रित FnO + Nifty 500 Screener (डबल नावे वगळून)")
-    st.caption("F&O आणि Nifty 500 मधील समान स्टॉक्सची नावे एकदाच घेऊन पॅरामीटर्समध्ये बसणारे स्टॉक्स शोधतो आणि त्यांचे Telegram व मोबाईल नोटिफिकेशन पाठवतो.")
+    st.caption("F&O आणि Nifty 500 मधील समान स्टॉक्सची नावे एकदाच घेऊन पॅरामीटर्समध्ये बसणारे स्टॉक्स (Big Movers + Pre-Momentum + 5-Rule + 1D/5m) शोधतो.")
 
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col3, col4 = st.columns(4)
     with col1:
-        min_vol_mult = st.slider("1D किमान व्हॉल्यूम (सरासरीच्या पट)", 1.0, 3.0, 1.3, 0.1)
+        min_vol_mult = st.slider("1D किमान व्हॉल्यूम (सरासरीच्या पट)", 0.8, 3.0, 1.15, 0.05)
     with col2:
-        bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
+        big_mover_pct = st.slider("🔥 Intraday Big Mover (% बदल)", 1.5, 6.0, 2.5, 0.25)
     with col3:
+        bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
+    with col4:
         scan_mode = st.selectbox("5m कन्फर्मेशन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live)"])
 
     st.markdown("#### ⚡ मोठी मूव्ह होण्याआधीचे Pre-Momentum पॅरामीटर्स (5m)")
@@ -1383,27 +1698,28 @@ with tab_combined_screener:
 
     opt_c1, opt_c2, opt_c3 = st.columns(3)
     with opt_c1:
+        enable_big_movers = st.checkbox("🔥 Intraday Big Movers शोधा (±2.5%+ रॅली/घसरण)", value=True)
         enable_pre_momentum = st.checkbox("⚡ Pre-Momentum स्टॉक्स शोधा", value=True)
         require_vwap_ema = st.checkbox("📊 VWAP व 9/20 Intraday EMA अट लागू करा", value=True)
     with opt_c2:
         enable_n500_5rule = st.checkbox("🎯 5-Rule Setup मध्ये बसणारे स्टॉक्स शोधा", value=True)
-        require_orb_or_pdhl_vol = st.checkbox("🎯 PDH/PDL किंवा 9:15–9:20 ORB जवळ व्हॉल्यूम", value=True)
+        require_orb_or_pdhl_vol = st.checkbox("🎯 फक्त PDH/PDL किंवा 9:15–9:20 ORB जवळच मर्यादित ठेवा", value=False)
     with opt_c3:
-        enable_1d_5m_confirm = st.checkbox("🕯️ 1D Candlestick + 5m कन्फर्मेशन दाखवा (ऐच्छिक)", value=False)
+        enable_1d_5m_confirm = st.checkbox("🕯️ 1D Candlestick + 5m कन्फर्मेशन दाखवा", value=True)
         notify_on_scan = st.checkbox("📲 पॅरामीटर्समध्ये बसणाऱ्या स्टॉक्सचे Telegram + Mobile अलर्ट पाठवा", value=True)
 
     bg_col1, bg_col2 = st.columns([2, 1])
     with bg_col1:
-        bg_auto_920_945 = st.checkbox("🤖 9:20 ते 9:45 AM दरम्यान दर 5 मिनिटांनी ऑटो-स्कॅन व नोटिफिकेशन पाठवा", value=True)
+        bg_auto_full_day = st.checkbox("🤖 संपूर्ण मार्केट वेळेत (9:16 AM ते 3:30 PM) दर 5 मिनिटांनी ऑटो-स्कॅन व नोटिफिकेशन पाठवा", value=True)
     with bg_col2:
         run_bg_now = st.button("🔔 आताच बॅकग्राउंड अलर्ट चेक करा")
 
-    @st.fragment(run_every=300 if bg_auto_920_945 else None)
+    @st.fragment(run_every=300 if bg_auto_full_day else None)
     def background_alert_watcher():
         now_ist = datetime.now(IST)
-        in_window = (now_ist.weekday() < 5) and (dt_time(9, 20) <= now_ist.time() <= dt_time(9, 46))
+        in_window = (now_ist.weekday() < 5) and (dt_time(9, 16) <= now_ist.time() <= dt_time(15, 31))
         cur_st = load_store()
-        if run_bg_now or (bg_auto_920_945 and in_window):
+        if run_bg_now or (bg_auto_full_day and in_window):
             cnt, status_msg = run_background_alert_cycle(
                 stock_universe=merged_unique_list,
                 cid=cur_st.get("client_id", "").strip(),
@@ -1412,6 +1728,8 @@ with tab_combined_screener:
                 tg_chat_id=cur_st.get("telegram_chat_id", "").strip(),
                 ntfy_topic=cur_st.get("ntfy_topic", "").strip(),
                 min_vol_mult=min_vol_mult,
+                enable_big_movers=enable_big_movers,
+                big_mover_pct=big_mover_pct,
                 enable_1d_5m_confirm=enable_1d_5m_confirm,
                 enable_pre_momentum=enable_pre_momentum,
                 pre_vol_mult=pre_vol_mult,
@@ -1427,9 +1745,10 @@ with tab_combined_screener:
                 n500_min_turnover=min_turnover_cr * 1_00_00_000,
                 n500_support_tol=support_tol_pct / 100.0,
                 n500_exclude_bearish=exclude_bearish,
+                include_indices=True,
             )
             if cnt > 0:
-                st.success(f"📲 {cnt} नवीन स्टॉक्सचे अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
+                st.success(f"📲 {cnt} नवीन अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
             elif run_bg_now:
                 st.caption(f"बॅकग्राउंड अलर्ट तपासणी पूर्ण ({status_msg}). नवीन अलर्ट नाहीत.")
 
@@ -1452,6 +1771,7 @@ with tab_combined_screener:
             st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
         else:
             fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+            big_movers_list = []
             pre_mom_list = []
             five_rule_matches = []
             matches = []
@@ -1472,11 +1792,58 @@ with tab_combined_screener:
                 status_text.text(f"स्कॅनिंग (युनिक): {short_name} ({idx + 1}/{total})")
                 try:
                     df_d = get_candles(fyers, fyers_symbol, "D", 320 if enable_n500_5rule else 45)
-                    df_5m = get_candles(fyers, fyers_symbol, "5", 7)
+                    df_5m_raw = get_candles(fyers, fyers_symbol, "5", 7)
+                    df_5m = get_closed_5m_df(df_5m_raw)
+                    if df_5m.empty:
+                        df_5m = df_5m_raw
                     df_15m = get_candles(fyers, fyers_symbol, "15", 7)
 
                     tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
 
+                    # 1) Intraday Big Movers
+                    if enable_big_movers and not df_d.empty and not df_5m.empty:
+                        bm_hit = detect_intraday_big_movers(df_d, df_5m, min_move_pct=big_mover_pct, min_vol_ratio=1.0)
+                        if bm_hit:
+                            bm_is_bull = bm_hit["Signal"].startswith("🟢")
+                            allow_bm = (
+                                bias_filter == "दोन्ही (Bullish & Bearish)"
+                                or (bias_filter == "फक्त Bullish" and bm_is_bull)
+                                or (bias_filter == "फक्त Bearish" and not bm_is_bull)
+                            )
+                            if allow_bm:
+                                big_movers_list.append({
+                                    "Signal": bm_hit["Signal"],
+                                    "Stock": short_name,
+                                    "Group": src_tag,
+                                    "Sector": sector,
+                                    "Time": bm_hit["Time"],
+                                    "LTP": bm_hit["LTP"],
+                                    "Chg_%": bm_hit["Chg_%"],
+                                    "Pace_Vol_x": bm_hit["Pace_Vol_x"],
+                                    "Setup": bm_hit["Setup"],
+                                    "Chart": tv_url,
+                                })
+                                if notify_on_scan:
+                                    d_key = f"{short_name}|{'Bullish' if bm_is_bull else 'Bearish'}|BigMover"
+                                    t_html = (
+                                        f"<b>🔥 {bm_hit['Signal']}: {short_name}</b> ({src_tag})
+"
+                                        f"LTP: <b>₹{bm_hit['LTP']}</b> ({bm_hit['Chg_%']:+}%) | Time: {bm_hit['Time']}
+"
+                                        f"Setup: {bm_hit['Setup']}
+<a href='{tv_url}'>Open Chart</a>"
+                                    )
+                                    a_row = {
+                                        "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                                        "stock": short_name,
+                                        "bias": bm_hit["Signal"],
+                                        "ltp": bm_hit["LTP"],
+                                        "detail": bm_hit["Setup"],
+                                    }
+                                    if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"{bm_hit['Signal']}: {short_name} ({bm_hit['Chg_%']:+}%)", bm_hit["Setup"], a_row, sent_keys_set, alert_state):
+                                        sent_alerts_now += 1
+
+                    # 2) Pre-Momentum Setup
                     if enable_pre_momentum and not df_5m.empty:
                         p_hit = detect_pre_momentum_5m(
                             df_5m=df_5m,
@@ -1513,9 +1880,12 @@ with tab_combined_screener:
                                 if notify_on_scan:
                                     d_key = f"{short_name}|{'Bullish' if p_is_bull else 'Bearish'}|PreMom|{p_hit['Time']}"
                                     t_html = (
-                                        f"<b>⚡ {p_hit['Signal']}: {short_name}</b> ({src_tag})\n"
-                                        f"LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}\n"
-                                        f"Setup: {p_hit['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
+                                        f"<b>⚡ {p_hit['Signal']}: {short_name}</b> ({src_tag})
+"
+                                        f"LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}
+"
+                                        f"Setup: {p_hit['Setup']}
+<a href='{tv_url}'>Open Chart</a>"
                                     )
                                     a_row = {
                                         "time": datetime.now(IST).strftime("%I:%M:%S %p"),
@@ -1527,6 +1897,7 @@ with tab_combined_screener:
                                     if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"{p_hit['Signal']}: {short_name} ₹{p_hit['LTP']}", p_hit["Setup"], a_row, sent_keys_set, alert_state):
                                         sent_alerts_now += 1
 
+                    # 3) 5-Rule Technical Setup
                     if enable_n500_5rule and not df_d.empty:
                         n_row = evaluate_nifty500_stock(
                             symbol=fyers_symbol,
@@ -1545,8 +1916,11 @@ with tab_combined_screener:
                                 d_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
                                 det_s = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
                                 t_html = (
-                                    f"<b>🎯 5-Rule Match: {short_name}</b> ({src_tag})\n"
-                                    f"Close: <b>₹{n_row['Close']}</b> | {det_s}\nRSI: {n_row['RSI_Yest_to_Now']}\n<a href='{tv_url}'>Open Chart</a>"
+                                    f"<b>🎯 5-Rule Match: {short_name}</b> ({src_tag})
+"
+                                    f"Close: <b>₹{n_row['Close']}</b> | {det_s}
+RSI: {n_row['RSI_Yest_to_Now']}
+<a href='{tv_url}'>Open Chart</a>"
                                 )
                                 a_row = {
                                     "time": datetime.now(IST).strftime("%I:%M:%S %p"),
@@ -1558,6 +1932,7 @@ with tab_combined_screener:
                                 if dispatch_unique_notification(d_key, tg_tok_val, tg_cid_val, ntfy_val, t_html, f"5-Rule Match: {short_name} ₹{n_row['Close']}", det_s, a_row, sent_keys_set, alert_state):
                                     sent_alerts_now += 1
 
+                    # 4) 1D Candlestick + 5m Confirmation
                     if enable_1d_5m_confirm and not df_d.empty and not df_5m.empty:
                         bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
                         if bias:
@@ -1616,8 +1991,24 @@ with tab_combined_screener:
                 for err in errors:
                     st.code(err)
 
+            if enable_big_movers:
+                st.subheader("🔥 आजचे मोठे इंट्रा-डे मूव्हर्स (Intraday Big Movers ±2.5%+)")
+                if big_movers_list:
+                    df_bm = pd.DataFrame(big_movers_list).drop_duplicates(subset=["Stock"])
+                    df_bm = df_bm.reindex(df_bm["Chg_%"].abs().sort_values(ascending=False).index)
+                    st.success(f"🚀 आज जोरदार हालचाल असलेले {len(df_bm)} स्टॉक्स सापडले!")
+                    st.dataframe(
+                        df_bm,
+                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                        use_container_width=True,
+                        hide_index=True
+                    )
+                else:
+                    st.info("सध्याच्या टक्केवारी निकषानुसार कोणताही मोठा मूव्हर आढळला नाही.")
+                st.divider()
+
             if enable_pre_momentum:
-                st.subheader("⚡ मोठी मूव्ह होण्याआधीचे Pre-Momentum स्टॉक्स (VWAP/EMA + Squeeze + PDH/PDL/ORB Vol)")
+                st.subheader("⚡ मोठी मूव्ह होण्याआधीचे Pre-Momentum स्टॉक्स (VWAP/EMA + Squeeze + Vol)")
                 if pre_mom_list:
                     df_pre = pd.DataFrame(pre_mom_list).drop_duplicates(subset=["Stock", "Signal", "Time"])
                     st.success(f"🔥 पॅरामीटर्समध्ये बसणारे {len(df_pre)} Pre-Momentum स्टॉक्स सापडले!")
@@ -1776,7 +2167,8 @@ with tab_news:
                 with st.expander(f"{item['Sentiment']} | {item['Stock']} ({item['Sector']})", expanded=False):
                     for n in item["All_News"]:
                         line_md = (
-                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  
+"
                             f"  👉 [Read Full Article (English)]({n['eng_link']})"
                         )
                         st.markdown(line_md)
