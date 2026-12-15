@@ -3,7 +3,7 @@ import os
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time as dt_time
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlparse
 import pandas as pd
@@ -293,7 +293,6 @@ def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
         if spot_ltp is None:
             spot_ltp = float(df_oc["Strike"].median())
 
-        # Resistance = Strike with highest positive Call Change in OI (Call Writing)
         ce_pos = df_oc[df_oc["CE_Chg_OI"] > 0]
         if not ce_pos.empty:
             res_row = ce_pos.loc[ce_pos["CE_Chg_OI"].idxmax()]
@@ -303,7 +302,6 @@ def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
             res_row = df_oc.loc[df_oc["CE_OI"].idxmax()]
             res2_strike = res_row["Strike"]
 
-        # Support = Strike with highest positive Put Change in OI (Put Writing)
         pe_pos = df_oc[df_oc["PE_Chg_OI"] > 0]
         if not pe_pos.empty:
             sup_row = pe_pos.loc[pe_pos["PE_Chg_OI"].idxmax()]
@@ -352,14 +350,6 @@ def evaluate_nifty500_stock(
     min_turnover=5_00_00_000,
     support_tol=0.02,
 ):
-    """
-    Implements the 5-step technical rules:
-    1. Support Zone: Yesterday's Low within 2% of 200 EMA (or 50 EMA) & Close above support
-    2. Bullish Pattern: Yesterday's candle is green (Close > Open) with Hammer or Bullish Engulfing
-    3. Follow-through Candle: Today's Latest Close > Yesterday's High (Prev High)
-    4. Volume Support: Today's Volume > 20 SMA Volume (and >= min_vol_ratio)
-    5. RSI & Trend: Yesterday's RSI(14) between 30 and 48, Today's RSI > Yesterday's RSI, and 10 EMA > 30 EMA
-    """
     if df is None or df.empty or len(df) < 55:
         return None
 
@@ -458,7 +448,7 @@ def evaluate_nifty500_stock(
     }
 
 
-def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
+def detect_daily_candlestick(df_daily, min_vol_mult=1.2):
     if len(df_daily) < 22:
         return None, None, 0.0
 
@@ -502,70 +492,456 @@ def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     return None, None, rel_vol
 
 
-def check_first_15m_to_next_5m(df_15m, df_5m, bias):
-    if df_15m.empty or df_5m.empty or bias not in ("Bullish", "Bearish"):
-        return False, None
+def detect_early_breakout_5m(
+    df_5m,
+    df_daily=None,
+    vol_mult_early=1.8,
+    min_early_move_pct=0.8,
+    max_move_pct=3.5,
+    near_level_pct=0.35,
+):
+    """
+    9:20 ते 9:45 AM प्री-ब्रेकआउट / अर्ली मोमेंटम स्कॅनर:
+    मोठी रॅली पूर्ण होण्यापूर्वीच (Early Stage मध्ये) खालील अटींवर स्टॉक पकडतो:
+    1. Opening Range (9:15-9:20 किंवा 9:15-9:30) हाय/लो ब्रेकआउट किंवा त्या जवळ (Near Breakout)
+    2. सुरुवातीच्या 5m कॅन्डल्समध्ये जोरदार व्हॉल्यूम उडी (Volume Spike vs मागील दिवसांच्या 5m सरासरीच्या)
+    3. कालच्या High/Low च्या जवळ किंवा ताजा ब्रेकआउट, आणि अद्याप रॅली अति-वाढलेली नाही (<= max_move_pct)
+    4. मजबूत कॅन्डल क्लोज (Bullish: Close वरच्या ३०% भागात; Bearish: Close खालच्या ३०% भागात)
+    """
+    if df_5m is None or df_5m.empty or len(df_5m) < 20:
+        return None
+
+    last_date = df_5m["datetime"].dt.date.iloc[-1]
+    day_df = df_5m[df_5m["datetime"].dt.date == last_date].reset_index(drop=True)
+    prev_df = df_5m[df_5m["datetime"].dt.date < last_date]
+
+    if len(day_df) < 2:
+        return None
+
+    # मागील दिवसांच्या सुरुवातीच्या 5m कॅन्डल्सची सरासरी व्हॉल्यूम (09:15 ते 09:45 दरम्यानची)
+    if not prev_df.empty:
+        prev_morning = prev_df[prev_df["datetime"].dt.strftime("%H:%M") <= "09:45"]
+        baseline_vol = float(prev_morning["volume"].mean()) if not prev_morning.empty else float(prev_df["volume"].tail(30).mean())
+    else:
+        baseline_vol = float(day_df["volume"].iloc[:-1].mean())
+
+    # कालचा Close, High, Low
+    prev_close = float(day_df["open"].iloc[0])
+    prev_day_high = None
+    prev_day_low = None
+    if df_daily is not None and not df_daily.empty:
+        prev_d = df_daily[df_daily["datetime"].dt.date < last_date]
+        if not prev_d.empty:
+            prev_close = float(prev_d["close"].iloc[-1])
+            prev_day_high = float(prev_d["high"].iloc[-1])
+            prev_day_low = float(prev_d["low"].iloc[-1])
+        elif len(df_daily) >= 2:
+            prev_close = float(df_daily["close"].iloc[-2])
+            prev_day_high = float(df_daily["high"].iloc[-2])
+            prev_day_low = float(df_daily["low"].iloc[-2])
+
+    # 9:15 ते 9:45 दरम्यानच्या कॅन्डल्स तपासा (सध्या मार्केट चालू असल्यास शेवटची 5m कॅन्डल)
+    morning_df = day_df[day_df["datetime"].dt.strftime("%H:%M") <= "09:45"].reset_index(drop=True)
+    scan_df = morning_df if len(morning_df) >= 2 else day_df
+
+    first_5m = scan_df.iloc[0]  # 09:15 ची पहिली 5m कॅन्डल
+    or_high = float(first_5m["high"])
+    or_low = float(first_5m["low"])
+
+    cur = scan_df.iloc[-1]
+    c_open = float(cur["open"])
+    c_high = float(cur["high"])
+    c_low = float(cur["low"])
+    c_close = float(cur["close"])
+    c_vol = float(cur["volume"])
+
+    c_range = c_high - c_low
+    if c_range <= 0:
+        return None
+
+    vol_ratio = round(c_vol / baseline_vol, 2) if baseline_vol > 0 else 0.0
+    day_chg_pct = ((c_close - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
+
+    # रॅली आधीच खूप निघून गेली असेल तर टाळा (जेणेकरून मोठी मूव्ह होण्याआधीचे स्टॉक्स दिसतील)
+    if abs(day_chg_pct) > max_move_pct:
+        return None
+
+    # कॅन्डल क्लोज स्ट्रेंथ (Close Position in Candle: 0 = Low, 1 = High)
+    close_pos = (c_close - c_low) / c_range
+
+    # Bullish Early Setup तपासणी
+    or_bull_break = (c_close > or_high) and (c_close > c_open)
+    near_or_high = (not or_bull_break) and (0 <= (or_high - c_close) / or_high * 100.0 <= near_level_pct) and (c_close > c_open)
+    pdh_break_or_near = False
+    if prev_day_high and prev_day_high > 0:
+        dist_pdh = ((prev_day_high - c_close) / prev_day_high) * 100.0
+        pdh_break_or_near = (-0.8 <= dist_pdh <= near_level_pct) and (c_close > c_open)
+
+    # Bearish Early Setup तपासणी
+    or_bear_break = (c_close < or_low) and (c_close < c_open)
+    near_or_low = (not or_bear_break) and (0 <= (c_close - or_low) / or_low * 100.0 <= near_level_pct) and (c_close < c_open)
+    pdl_break_or_near = False
+    if prev_day_low and prev_day_low > 0:
+        dist_pdl = ((c_close - prev_day_low) / prev_day_low) * 100.0
+        pdl_break_or_near = (-0.8 <= dist_pdl <= near_level_pct) and (c_close < c_open)
+
+    vol_spike_ok = vol_ratio >= vol_mult_early
+
+    # Bullish Early Trigger
+    if vol_spike_ok and close_pos >= 0.65 and day_chg_pct >= min_early_move_pct and (or_bull_break or near_or_high or pdh_break_or_near):
+        tags = [f"5m Vol {vol_ratio}x"]
+        if or_bull_break:
+            tags.append("9:15 ORB High Break")
+        elif near_or_high:
+            tags.append("Near 9:15 High")
+        if pdh_break_or_near:
+            tags.append("Prev Day High Zone")
+        return {
+            "Signal": "🟢 Early Bullish",
+            "Time": cur["datetime"].strftime("%H:%M"),
+            "LTP": round(c_close, 2),
+            "Move_%": round(day_chg_pct, 2),
+            "5m_Vol_x": vol_ratio,
+            "Setup_Reason": " | ".join(tags),
+        }
+
+    # Bearish Early Trigger
+    if vol_spike_ok and close_pos <= 0.35 and day_chg_pct <= -min_early_move_pct and (or_bear_break or near_or_low or pdl_break_or_near):
+        tags = [f"5m Vol {vol_ratio}x"]
+        if or_bear_break:
+            tags.append("9:15 ORB Low Break")
+        elif near_or_low:
+            tags.append("Near 9:15 Low")
+        if pdl_break_or_near:
+            tags.append("Prev Day Low Zone")
+        return {
+            "Signal": "🔴 Early Bearish",
+            "Time": cur["datetime"].strftime("%H:%M"),
+            "LTP": round(c_close, 2),
+            "Move_%": round(day_chg_pct, 2),
+            "5m_Vol_x": vol_ratio,
+            "Setup_Reason": " | ".join(tags),
+        }
+
+    return None
+
+
+def check_first_15m_to_next_5m(df_15m, df_5m, bias=None, any_time_breakout=True):
+    if df_15m.empty or df_5m.empty:
+        return False, None, None
 
     last_day = df_15m["datetime"].dt.date.iloc[-1]
     d15_day = df_15m[df_15m["datetime"].dt.date == last_day]
     d5_day = df_5m[df_5m["datetime"].dt.date == last_day]
 
     if d15_day.empty or d5_day.empty:
-        return False, None
+        return False, None, None
 
     c15 = d15_day.iloc[0]
     after_930 = d5_day[d5_day["datetime"].dt.strftime("%H:%M") >= "09:30"]
     if after_930.empty:
-        return False, None
+        return False, None, None
 
-    c5_next = after_930.iloc[0]
+    candidates = after_930 if any_time_breakout else after_930.iloc[:1]
 
-    if bias == "Bullish":
-        ok = (c15["close"] >= c15["open"]) and (c5_next["close"] > c15["high"]) and (c5_next["close"] > c5_next["open"])
-    else:
-        ok = (c15["close"] <= c15["open"]) and (c5_next["close"] < c15["low"]) and (c5_next["close"] < c5_next["open"])
+    for _, c5 in candidates.iterrows():
+        t_str = c5["datetime"].strftime("%H:%M")
+        bull_ok = (c5["close"] > c15["high"]) and (c5["close"] > c5["open"])
+        bear_ok = (c5["close"] < c15["low"]) and (c5["close"] < c5["open"])
 
-    if ok:
-        info = f"{last_day.strftime('%d-%m')} | 15m Cl: {round(c15['close'], 2)} -> 5m(09:35) Cl: {round(c5_next['close'], 2)}"
-        return True, info
-    return False, None
+        if bias == "Bullish" and bull_ok:
+            info = f"{last_day.strftime('%d-%m')} | 15m H: {round(c15['high'], 2)} -> 5m({t_str}) Cl: {round(c5['close'], 2)}"
+            return True, "Bullish", info
+        elif bias == "Bearish" and bear_ok:
+            info = f"{last_day.strftime('%d-%m')} | 15m L: {round(c15['low'], 2)} -> 5m({t_str}) Cl: {round(c5['close'], 2)}"
+            return True, "Bearish", info
+        elif bias is None:
+            if bull_ok:
+                info = f"{last_day.strftime('%d-%m')} | 15m H: {round(c15['high'], 2)} -> 5m({t_str}) Cl: {round(c5['close'], 2)}"
+                return True, "Bullish", info
+            if bear_ok:
+                info = f"{last_day.strftime('%d-%m')} | 15m L: {round(c15['low'], 2)} -> 5m({t_str}) Cl: {round(c5['close'], 2)}"
+                return True, "Bearish", info
+
+    return False, None, None
 
 
-def check_5min_confirmation(df_5m, bias, full_day=True):
+def check_5min_confirmation(df_5m, bias, full_day=True, vol_mult_5m=1.2, require_follow=False):
     if len(df_5m) < 15 or bias not in ("Bullish", "Bearish"):
         return False, None
 
+    last_idx = len(df_5m) - 2 if require_follow else len(df_5m) - 1
     if not full_day:
-        indices = [len(df_5m) - 2]
+        indices = [last_idx]
     else:
         last_date = df_5m["datetime"].dt.date.iloc[-1]
         today_mask = df_5m["datetime"].dt.date == last_date
         day_indices = df_5m.index[today_mask].tolist()
-        indices = [i for i in day_indices if 10 <= i <= len(df_5m) - 2]
+        indices = [i for i in day_indices if 10 <= i <= last_idx]
 
     for i in reversed(indices):
         window = df_5m.iloc[i - 10:i]
         avg_5m_vol = window["volume"].mean()
         c_trig = df_5m.iloc[i]
-        c_follow = df_5m.iloc[i + 1]
+        c_follow = df_5m.iloc[i + 1] if (i + 1 < len(df_5m)) else c_trig
 
         if bias == "Bullish":
             res_level = window["high"].max()
             b1 = c_trig["close"] > res_level and c_trig["close"] > c_trig["open"]
-            b2 = avg_5m_vol == 0 or c_trig["volume"] > avg_5m_vol * 1.3
-            b3 = c_follow["close"] >= c_trig["close"]
+            b2 = avg_5m_vol == 0 or c_trig["volume"] >= avg_5m_vol * vol_mult_5m
+            b3 = (not require_follow) or (c_follow["close"] >= c_trig["close"])
             if b1 and b2 and b3:
-                return True, c_follow["datetime"].strftime("%d-%m %H:%M")
+                ts_candle = c_follow if require_follow else c_trig
+                return True, ts_candle["datetime"].strftime("%d-%m %H:%M")
 
         elif bias == "Bearish":
             sup_level = window["low"].min()
             s1 = c_trig["close"] < sup_level and c_trig["close"] < c_trig["open"]
-            s2 = avg_5m_vol == 0 or c_trig["volume"] > avg_5m_vol * 1.3
-            s3 = c_follow["close"] <= c_trig["close"]
+            s2 = avg_5m_vol == 0 or c_trig["volume"] >= avg_5m_vol * vol_mult_5m
+            s3 = (not require_follow) or (c_follow["close"] <= c_trig["close"])
             if s1 and s2 and s3:
-                return True, c_follow["datetime"].strftime("%d-%m %H:%M")
+                ts_candle = c_follow if require_follow else c_trig
+                return True, ts_candle["datetime"].strftime("%d-%m %H:%M")
 
     return False, None
+
+
+def scan_5m_general_activity(
+    df_5m,
+    df_daily=None,
+    lookback=10,
+    vol_mult=1.3,
+    min_pct_change=1.5,
+    full_day=True,
+):
+    if df_5m is None or df_5m.empty or len(df_5m) < lookback + 2:
+        return None
+
+    last_date = df_5m["datetime"].dt.date.iloc[-1]
+    day_df = df_5m[df_5m["datetime"].dt.date == last_date].reset_index(drop=True)
+    if len(day_df) < 3:
+        return None
+
+    ref_price = float(day_df["open"].iloc[0])
+    if df_daily is not None and not df_daily.empty:
+        d_dates = df_daily["datetime"].dt.date
+        prev_days = df_daily[d_dates < last_date]
+        if not prev_days.empty:
+            ref_price = float(prev_days["close"].iloc[-1])
+        elif len(df_daily) >= 2:
+            ref_price = float(df_daily["close"].iloc[-2])
+
+    cur_latest = day_df.iloc[-1]
+    latest_close = float(cur_latest["close"])
+    pct_change_latest = ((latest_close - ref_price) / ref_price) * 100.0 if ref_price > 0 else 0.0
+
+    start_i = 2 if full_day else (len(day_df) - 1)
+    best_hit = None
+
+    for i in range(len(day_df) - 1, max(1, start_i) - 1, -1):
+        cur = day_df.iloc[i]
+        win_start = max(0, i - lookback)
+        prev_win = day_df.iloc[win_start:i]
+        if prev_win.empty:
+            continue
+
+        avg_vol = float(prev_win["volume"].mean())
+        vol_ratio = round(float(cur["volume"]) / avg_vol, 2) if avg_vol > 0 else 0.0
+
+        c_close = float(cur["close"])
+        c_open = float(cur["open"])
+        high_break = (c_close > float(prev_win["high"].max())) and (c_close > c_open)
+        low_break = (c_close < float(prev_win["low"].min())) and (c_close < c_open)
+        bar_pct = ((c_close - ref_price) / ref_price) * 100.0 if ref_price > 0 else 0.0
+
+        vol_ok = vol_ratio >= vol_mult
+        move_ok = abs(bar_pct) >= min_pct_change
+
+        if (vol_ok and (high_break or low_break or move_ok)) or (abs(pct_change_latest) >= min_pct_change and i == len(day_df) - 1):
+            reasons = []
+            if high_break:
+                reasons.append(f"{len(prev_win)}-bar High Break")
+            if low_break:
+                reasons.append(f"{len(prev_win)}-bar Low Break")
+            if vol_ok:
+                reasons.append(f"5m Vol {vol_ratio}x")
+            if abs(pct_change_latest) >= min_pct_change:
+                reasons.append(f"{round(pct_change_latest, 2)}% Day Move")
+
+            if not reasons:
+                continue
+
+            if low_break or pct_change_latest <= -min_pct_change:
+                direction = "🔴 Bearish"
+            else:
+                direction = "🟢 Bullish"
+
+            best_hit = {
+                "Signal": direction,
+                "Trigger_Time": cur["datetime"].strftime("%d-%m %H:%M"),
+                "LTP": round(latest_close, 2),
+                "Day_Chg_%": round(pct_change_latest, 2),
+                "5m_Vol_x": vol_ratio,
+                "Triggered_By": " | ".join(reasons),
+            }
+            break
+
+    return best_hit
+
+
+def run_intraday_5m_scan(active_scan_list, active_cid, active_token, cfg):
+    fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
+    early_920_945_hits = []
+    general_5m_hits = []
+    matches_1d_5m = []
+    bullish_15_to_5 = []
+    bearish_15_to_5 = []
+
+    progress = st.progress(0)
+    status_text = st.empty()
+    total = len(active_scan_list)
+
+    for idx, (fyers_symbol, short_name, sector) in enumerate(active_scan_list):
+        status_text.text(f"ऑटो स्कॅनिंग: {short_name} ({idx + 1}/{total})")
+        try:
+            df_d = get_candles(fyers, fyers_symbol, "D", 35)
+            df_5m = get_candles(fyers, fyers_symbol, "5", 5)
+            df_15m = get_candles(fyers, fyers_symbol, "15", 5)
+
+            tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+            bias_filter = cfg["bias_filter"]
+
+            # 0) 9:20 ते 9:45 Early Pre-Breakout Scanner (मोठी मूव्ह होण्याआधीच)
+            if not df_5m.empty:
+                early_hit = detect_early_breakout_5m(
+                    df_5m=df_5m,
+                    df_daily=df_d,
+                    vol_mult_early=cfg["vol_mult_early"],
+                    min_early_move_pct=cfg["min_early_move_pct"],
+                    max_move_pct=cfg["max_early_move_pct"],
+                    near_level_pct=cfg["near_level_pct"],
+                )
+                if early_hit:
+                    e_is_bull = early_hit["Signal"].startswith("🟢")
+                    allow_e = (
+                        bias_filter == "दोन्ही (Bullish & Bearish)"
+                        or (bias_filter == "फक्त Bullish" and e_is_bull)
+                        or (bias_filter == "फक्त Bearish" and not e_is_bull)
+                    )
+                    if allow_e:
+                        early_920_945_hits.append({
+                            "Signal": early_hit["Signal"],
+                            "Stock": short_name,
+                            "Sector": sector,
+                            "Time": early_hit["Time"],
+                            "LTP": early_hit["LTP"],
+                            "Move_%": early_hit["Move_%"],
+                            "5m_Vol_x": early_hit["5m_Vol_x"],
+                            "Setup_Reason": early_hit["Setup_Reason"],
+                            "Chart": tv_url,
+                        })
+
+            # 1) Pure 5m Intraday Activity
+            if not df_5m.empty:
+                gen_hit = scan_5m_general_activity(
+                    df_5m=df_5m,
+                    df_daily=df_d,
+                    lookback=cfg["lookback_5m"],
+                    vol_mult=cfg["min_5m_vol"],
+                    min_pct_change=cfg["min_5m_pct"],
+                    full_day=cfg["is_full_day"],
+                )
+                if gen_hit:
+                    g_is_bull = gen_hit["Signal"].startswith("🟢")
+                    allow_g = (
+                        bias_filter == "दोन्ही (Bullish & Bearish)"
+                        or (bias_filter == "फक्त Bullish" and g_is_bull)
+                        or (bias_filter == "फक्त Bearish" and not g_is_bull)
+                    )
+                    if allow_g:
+                        general_5m_hits.append({
+                            "Signal": gen_hit["Signal"],
+                            "Stock": short_name,
+                            "Sector": sector,
+                            "LTP": gen_hit["LTP"],
+                            "Day_Chg_%": gen_hit["Day_Chg_%"],
+                            "5m_Vol_x": gen_hit["5m_Vol_x"],
+                            "Trigger_Time": gen_hit["Trigger_Time"],
+                            "Triggered_By": gen_hit["Triggered_By"],
+                            "Chart": tv_url,
+                        })
+
+            # 2) 1D Bias + 15m->5m Breakout + 1D->5m Confirmation
+            bias, pattern_name, rel_vol = (None, None, 0.0)
+            if not df_d.empty:
+                bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=cfg["min_vol_mult"])
+
+            if not df_15m.empty and not df_5m.empty:
+                op_ok, op_dir, op_info = check_first_15m_to_next_5m(
+                    df_15m, df_5m, bias=bias, any_time_breakout=cfg["anytime_15m_break"]
+                )
+                if op_ok and op_dir:
+                    allow_op = (
+                        bias_filter == "दोन्ही (Bullish & Bearish)"
+                        or (bias_filter == "फक्त Bullish" and op_dir == "Bullish")
+                        or (bias_filter == "फक्त Bearish" and op_dir == "Bearish")
+                    )
+                    if allow_op:
+                        row_item = {
+                            "Stock": short_name,
+                            "Sector": sector,
+                            "1D_Pattern": pattern_name or "5m Momentum Only",
+                            "15m_to_5m_Break": op_info,
+                            "LTP": round(df_5m["close"].iloc[-1], 2),
+                            "1D_Vol": f"{rel_vol}x" if rel_vol > 0 else "-",
+                            "Chart": tv_url,
+                        }
+                        if op_dir == "Bullish":
+                            bullish_15_to_5.append(row_item)
+                        else:
+                            bearish_15_to_5.append(row_item)
+
+            if bias and not df_5m.empty:
+                is_bull = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bullish") and bias == "Bullish"
+                is_bear = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bearish") and bias == "Bearish"
+                if is_bull or is_bear:
+                    sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
+                    confirmed, trig_time = check_5min_confirmation(
+                        df_5m,
+                        bias,
+                        full_day=cfg["is_full_day"],
+                        vol_mult_5m=cfg["min_5m_vol"],
+                        require_follow=cfg["require_5m_follow"],
+                    )
+                    if confirmed:
+                        matches_1d_5m.append({
+                            "Signal": sig_label,
+                            "Stock": short_name,
+                            "Sector": sector,
+                            "1D_Pattern": pattern_name,
+                            "5m_Confirm_Time": trig_time,
+                            "LTP": round(df_5m["close"].iloc[-1], 2),
+                            "1D_Vol": f"{rel_vol}x",
+                            "Chart": tv_url,
+                        })
+
+            if (idx + 1) % 8 == 0:
+                time.sleep(0.12)
+        except Exception:
+            pass
+        progress.progress((idx + 1) / total)
+
+    progress.empty()
+    status_text.empty()
+
+    return {
+        "scan_time": datetime.now(IST).strftime("%d-%b-%Y %I:%M:%S %p IST"),
+        "early_920_945": early_920_945_hits,
+        "general_5m": general_5m_hits,
+        "bull_15_5": bullish_15_to_5,
+        "bear_15_5": bearish_15_to_5,
+        "matches_1d_5m": matches_1d_5m,
+    }
 
 
 store = load_store()
@@ -622,19 +998,249 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
         st.info("लॉगिन लिंक दिसण्यासाठी वर तुमचा Client ID आणि Secret Key टाका.")
 
 
-stock_list = load_stock_universe("fno_stocks.csv")
-st.caption(f"एकूण F&O स्टॉक्स: {len(stock_list)}")
+fno_list = load_stock_universe("fno_stocks.csv")
+n500_csv_path = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
+n500_universe = load_stock_universe(n500_csv_path)
+st.caption(f"एकूण F&O स्टॉक्स: {len(fno_list)} | Nifty 500 स्टॉक्स: {len(n500_universe)}")
 
-# टॅब क्रमांक: १) Index OI Support/Resistance, २) FnO, ३) Nifty 500, ४) News (शेवटी)
-tab_indices, tab_fno, tab_n500, tab_news = st.tabs([
+# टॅब क्रमांक: १) 9:20-9:45 Auto Intraday 5m Scanner, २) Index OI Support/Resistance, ३) Nifty 500, ४) News
+tab_fno, tab_indices, tab_n500, tab_news = st.tabs([
+    "⚡ 9:20–9:45 Auto Intraday 5m Screener",
     "📈 Nifty, BankNifty & Sensex (OI Support & Resistance)",
-    "🕯️ FnO (1D Candlestick + 5m Confirmation)",
     "🎯 Nifty 500 Exact Screener",
     "📰 Stock Market News (Mon–Sun)",
 ])
 
 # ==============================================================================
-# TAB 1: NIFTY, BANKNIFTY, SENSEX - CHANGE IN OI SUPPORT & RESISTANCE (15m AUTO)
+# TAB 1 (DEFAULT): 9:20 TO 9:45 AUTO-SCANNER + PRE-BREAKOUT 5m SCREENER
+# ==============================================================================
+with tab_fno:
+    st.subheader("⚡ 9:20 ते 9:45 AM ऑटोमॅटिक Intraday 5m Pre-Breakout Screener")
+    st.caption(
+        "सकाळी 9:20 ते 9:45 दरम्यान दर 5 मिनिटांनी आपोआप स्कॅन करून मोठी इंट्राडे रॅली सुरू होण्यापूर्वीचे "
+        "(9:15 ORB ब्रेकआउट / कालच्या High-Low जवळचे / व्हॉल्यूम स्पाइक) स्टॉक्स लगेच दाखवतो."
+    )
+
+    auto_col1, auto_col2, auto_col3 = st.columns([2, 1, 1])
+    with auto_col1:
+        auto_920_945_enabled = st.toggle(
+            "🤖 9:20 ते 9:45 AM ऑटो-स्कॅन सुरू ठेवा (दर 5 मिनिटांनी आपोआप अपडेट)",
+            value=True,
+        )
+    with auto_col2:
+        auto_outside_window = st.checkbox(
+            "9:45 नंतरही दर 5 मिनिटांनी ऑटो-स्कॅन चालू ठेवा",
+            value=False,
+        )
+    with auto_col3:
+        manual_5m_scan_btn = st.button("🚀 आताच स्कॅन करा", type="primary", use_container_width=True)
+
+    u_col1, u_col2, u_col3 = st.columns(3)
+    with u_col1:
+        universe_choice = st.selectbox(
+            "कोणत्या यादीत स्कॅन करायचे?",
+            ["F&O + Nifty 500 (एकत्रित - सर्व स्टॉक्स)", "फक्त F&O स्टॉक्स (जलद स्कॅन)", "फक्त Nifty 500 स्टॉक्स"],
+            index=0
+        )
+    with u_col2:
+        bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
+    with u_col3:
+        scan_mode = st.selectbox("5m स्कॅन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या कॅन्डलवर (Live)"])
+
+    with st.expander("⚙️ 9:20–9:45 Pre-Breakout आणि 5m फिल्टर सेटिंग्ज", expanded=False):
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            vol_mult_early = st.slider("9:20–9:45 व्हॉल्यूम स्पाइक (सरासरीच्या पट)", 1.2, 4.0, 1.8, 0.1)
+        with e2:
+            min_early_move_pct = st.slider("किमान शुरुआती हालचाल (%)", 0.3, 2.5, 0.7, 0.1)
+        with e3:
+            max_early_move_pct = st.slider("कमाल हालचाल मर्यादा (% - रॅलीआधी पकडण्यासाठी)", 1.5, 6.0, 3.5, 0.25)
+        with e4:
+            near_level_pct = st.slider("ब्रेकआउट लेव्हल जवळील अंतर (%)", 0.1, 1.0, 0.35, 0.05)
+
+        f1, f2, f3, f4 = st.columns(4)
+        with f1:
+            min_5m_pct = st.slider("संपूर्ण दिवस % हालचाल (5m)", 0.5, 5.0, 1.5, 0.25)
+        with f2:
+            min_5m_vol = st.slider("5m सामान्य व्हॉल्यूम पट", 1.0, 3.0, 1.3, 0.1)
+        with f3:
+            lookback_5m = st.slider("5m ब्रेकआउट कॅन्डल रेंज (Bars)", 5, 25, 10, 1)
+        with f4:
+            min_vol_mult = st.slider("1D किमान व्हॉल्यूम पट", 1.0, 3.0, 1.2, 0.1)
+
+        c_opt1, c_opt2 = st.columns(2)
+        with c_opt1:
+            anytime_15m_break = st.checkbox("पहिल्या 15m कॅन्डलचा ब्रेकआउट दिवसभरात केव्हाही झाला तरी दाखवा", value=True)
+        with c_opt2:
+            require_5m_follow = st.checkbox("5m ब्रेकआउट नंतर पुढच्या कॅन्डलचे कन्फर्मेशन अनिवार्य ठेवा", value=False)
+
+    if universe_choice.startswith("F&O + Nifty"):
+        combined_map = {}
+        for sym, sname, sec in fno_list + n500_universe:
+            if sym not in combined_map:
+                combined_map[sym] = (sym, sname, sec)
+        active_scan_list = list(combined_map.values())
+    elif universe_choice.startswith("फक्त F&O"):
+        active_scan_list = fno_list
+    else:
+        active_scan_list = n500_universe
+
+    st.caption(f"निवडलेल्या यादीतील एकूण युनिक स्टॉक्स: **{len(active_scan_list)}**")
+
+    scan_cfg = {
+        "bias_filter": bias_filter,
+        "is_full_day": scan_mode.startswith("संपूर्ण"),
+        "vol_mult_early": vol_mult_early,
+        "min_early_move_pct": min_early_move_pct,
+        "max_early_move_pct": max_early_move_pct,
+        "near_level_pct": near_level_pct,
+        "min_5m_pct": min_5m_pct,
+        "min_5m_vol": min_5m_vol,
+        "lookback_5m": lookback_5m,
+        "min_vol_mult": min_vol_mult,
+        "anytime_15m_break": anytime_15m_break,
+        "require_5m_follow": require_5m_follow,
+    }
+
+    @st.fragment(run_every=300 if (auto_920_945_enabled or auto_outside_window) else None)
+    def auto_5m_scanner_fragment():
+        now_ist = datetime.now(IST)
+        cur_t = now_ist.time()
+        in_morning_window = (dt_time(9, 20) <= cur_t <= dt_time(9, 46))
+        is_weekday = now_ist.weekday() < 5  # Mon-Fri
+
+        current_store = load_store()
+        active_token = current_store.get("access_token", "").strip()
+        active_cid = current_store.get("client_id", "").strip()
+
+        if not active_token or not active_cid:
+            st.warning("⚠️ ऑटो-स्कॅन सुरू होण्यासाठी कृपया वर Fyers Access Token जनरेट करा.")
+            return
+
+        # कधी स्कॅन चालवायचा ते ठरवणे
+        should_run = False
+        run_reason = ""
+
+        if manual_5m_scan_btn:
+            should_run = True
+            run_reason = "मॅन्युअल स्कॅन"
+        elif is_weekday and in_morning_window and auto_920_945_enabled:
+            should_run = True
+            run_reason = "9:20–9:45 AM ऑटो-स्कॅन"
+        elif is_weekday and auto_outside_window and (dt_time(9, 15) <= cur_t <= dt_time(15, 30)):
+            should_run = True
+            run_reason = "लाइव्ह मार्केट ऑटो-स्कॅन"
+        elif "last_5m_scan_result" not in st.session_state:
+            # पेज पहिल्यांदा उघडल्यावर एकदा शेवटच्या सत्राचा डेटा आपोआप दाखवणे
+            should_run = True
+            run_reason = "प्रारंभिक ऑटो-लोड"
+
+        if in_morning_window and is_weekday:
+            st.success(f"🟢 **सध्या 9:20 ते 9:45 AM ऑटो-स्कॅन विंडो सक्रिय आहे!** (सध्याची वेळ: {now_ist.strftime('%I:%M:%S %p IST')})")
+        else:
+            st.info(
+                f"🕒 सध्याची वेळ: **{now_ist.strftime('%I:%M:%S %p IST')}** | "
+                f"सोम–शुक्र **सकाळी 9:20 ते 9:45 AM** दरम्यान दर 5 मिनिटांनी ऑटो-स्कॅन आपोआप चालेल."
+            )
+
+        if should_run:
+            st.caption(f"⚙️ सक्रिय मोड: **{run_reason}**...")
+            st.session_state["last_5m_scan_result"] = run_intraday_5m_scan(
+                active_scan_list=active_scan_list,
+                active_cid=active_cid,
+                active_token=active_token,
+                cfg=scan_cfg,
+            )
+
+        res = st.session_state.get("last_5m_scan_result")
+        if not res:
+            return
+
+        st.caption(f"✅ शेवटचा स्कॅन पूर्ण: **{res['scan_time']}**")
+
+        # ०) सर्वात वर: 9:20 ते 9:45 Pre-Breakout Stocks (मोठी मूव्ह होण्याआधीचे स्टॉक्स)
+        st.subheader("🎯 1) 9:20–9:45 AM Pre-Breakout & Early Momentum Stocks (मोठी रॅली सुरू होण्यापूर्वीचे स्टॉक्स)")
+        if res["early_920_945"]:
+            df_early = pd.DataFrame(res["early_920_945"]).sort_values(by="5m_Vol_x", ascending=False)
+            st.success(f"🔥 मोठी मूव्ह देऊ शकणारे **{len(df_early)}** अर्ली-ब्रेकआउट स्टॉक्स सापडले!")
+            st.dataframe(
+                df_early,
+                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("सध्याच्या निकषानुसार 9:20–9:45 अर्ली ब्रेकआउट स्टॉक आढळला नाही.")
+
+        st.divider()
+
+        # १) Pure 5m Intraday Activity
+        st.subheader("⚡ 2) Pure 5m Intraday Activity (व्हॉल्यूम स्पाइक / रेंज ब्रेकआउट / % मूव्ह)")
+        if res["general_5m"]:
+            df_gen5 = pd.DataFrame(res["general_5m"]).sort_values(
+                by="Day_Chg_%", key=lambda s: s.abs(), ascending=False
+            )
+            st.success(f"🎉 5-मिनिटांच्या चार्टवर हालचाल असलेले एकूण **{len(df_gen5)}** स्टॉक्स सापडले!")
+            st.dataframe(
+                df_gen5,
+                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("सध्या दिलेल्या 5m निकषानुसार कोणताही स्टॉक सापडला नाही.")
+
+        st.divider()
+
+        # २) पहिल्या 15m कॅन्डलचा 5m ब्रेकआउट
+        st.subheader("⏱️ 3) पहिल्या 15m कॅन्डल रेंजचा 5m ब्रेकआउट झालेले स्टॉक्स")
+        col_b, col_s = st.columns(2)
+
+        with col_b:
+            st.markdown("### 🟢 Bullish 15m → 5m ब्रेकआउट")
+            if res["bull_15_5"]:
+                st.success(f"एकूण {len(res['bull_15_5'])} Bullish स्टॉक्स")
+                st.dataframe(
+                    pd.DataFrame(res["bull_15_5"]),
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
+
+        with col_s:
+            st.markdown("### 🔴 Bearish 15m → 5m ब्रेकडाउन")
+            if res["bear_15_5"]:
+                st.error(f"एकूण {len(res['bear_15_5'])} Bearish स्टॉक्स")
+                st.dataframe(
+                    pd.DataFrame(res["bear_15_5"]),
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
+
+        st.divider()
+
+        # ३) 1D Candlestick + 5m कन्फर्मेशन
+        st.subheader("🕯️ 4) 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
+        if res["matches_1d_5m"]:
+            st.success(f"🎉 एकूण {len(res['matches_1d_5m'])} स्टॉक्समध्ये 1D पॅटर्न + 5m कन्फर्मेशन सापडले!")
+            st.dataframe(
+                pd.DataFrame(res["matches_1d_5m"]),
+                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                use_container_width=True,
+                hide_index=True
+            )
+        else:
+            st.info("सध्या 1D पॅटर्न + 5m कन्फर्मेशन निकषानुसार कोणताही स्टॉक सापडला नाही.")
+
+    auto_5m_scanner_fragment()
+
+# ==============================================================================
+# TAB 2: NIFTY, BANKNIFTY, SENSEX - CHANGE IN OI SUPPORT & RESISTANCE (15m AUTO)
 # ==============================================================================
 with tab_indices:
     st.subheader("📈 Nifty 50, BankNifty & Sensex — Change in OI Support & Resistance")
@@ -703,127 +1309,6 @@ with tab_indices:
     render_indices_oi_dashboard()
 
 # ==============================================================================
-# TAB 2: FnO (1D Candlestick + 5m Confirmation)
-# ==============================================================================
-with tab_fno:
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        min_vol_mult = st.slider("1D किमान व्हॉल्यूम (सरासरीच्या पट)", 1.0, 3.0, 1.3, 0.1)
-    with col2:
-        bias_filter = st.selectbox("दिशा निवडा (Direction)", ["दोन्ही (Bullish & Bearish)", "फक्त Bullish", "फक्त Bearish"])
-    with col3:
-        scan_mode = st.selectbox("5m कन्फर्मेशन मोड", ["संपूर्ण दिवसभर (Full Last Session)", "फक्त शेवटच्या १० मिनिटांत (Live)"])
-
-    if st.button("🚀 Candlestick स्कॅन सुरू करा"):
-        current_store = load_store()
-        active_token = current_store.get("access_token", "").strip()
-        active_cid = current_store.get("client_id", "").strip()
-
-        if not active_token or not active_cid:
-            st.warning("कृपया आधी वर जाऊन Fyers लॉगिन करा आणि Access Token जनरेट करा.")
-        else:
-            fyers = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
-            matches = []
-            bullish_15_to_5 = []
-            bearish_15_to_5 = []
-            progress = st.progress(0)
-            status_text = st.empty()
-            is_full_day = scan_mode.startswith("संपूर्ण")
-
-            for idx, (fyers_symbol, short_name, sector) in enumerate(stock_list):
-                status_text.text(f"स्कॅनिंग: {short_name} ({idx + 1}/{len(stock_list)})")
-                try:
-                    df_d = get_candles(fyers, fyers_symbol, "D", 45)
-                    df_5m = get_candles(fyers, fyers_symbol, "5", 7)
-                    df_15m = get_candles(fyers, fyers_symbol, "15", 7)
-
-                    if not df_d.empty and not df_5m.empty:
-                        bias, pattern_name, rel_vol = detect_daily_candlestick(df_d, min_vol_mult=min_vol_mult)
-                        if bias:
-                            is_bull = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bullish") and bias == "Bullish"
-                            is_bear = bias_filter in ("दोन्ही (Bullish & Bearish)", "फक्त Bearish") and bias == "Bearish"
-                            if is_bull or is_bear:
-                                sig_label = "🟢 Bullish" if bias == "Bullish" else "🔴 Bearish"
-                                tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-
-                                confirmed, trig_time = check_5min_confirmation(df_5m, bias, full_day=is_full_day)
-                                if confirmed:
-                                    matches.append({
-                                        "Signal": sig_label,
-                                        "Stock": short_name,
-                                        "Sector": sector,
-                                        "1D_Pattern": pattern_name,
-                                        "5m_Confirm_Time": trig_time,
-                                        "LTP": round(df_5m["close"].iloc[-1], 2),
-                                        "1D_Vol": f"{rel_vol}x",
-                                        "Chart": tv_url
-                                    })
-
-                                op_ok, op_info = check_first_15m_to_next_5m(df_15m, df_5m, bias)
-                                if op_ok:
-                                    row_item = {
-                                        "Stock": short_name,
-                                        "Sector": sector,
-                                        "1D_Pattern": pattern_name,
-                                        "15m_to_5m_Close": op_info,
-                                        "LTP": round(df_5m["close"].iloc[-1], 2),
-                                        "1D_Vol": f"{rel_vol}x",
-                                        "Chart": tv_url
-                                    }
-                                    if bias == "Bullish":
-                                        bullish_15_to_5.append(row_item)
-                                    else:
-                                        bearish_15_to_5.append(row_item)
-                    time.sleep(0.15)
-                except Exception:
-                    pass
-                progress.progress((idx + 1) / len(stock_list))
-
-            status_text.text("स्कॅनिंग पूर्ण झाले.")
-
-            st.subheader("⏱️ इंट्रा-डे: पहिल्या 15m कॅन्डल क्लोज नंतर पुढच्या 5m कॅन्डल क्लोज झालेले स्टॉक्स")
-            col_b, col_s = st.columns(2)
-
-            with col_b:
-                st.markdown("### 🟢 Bullish स्टॉक्सची यादी")
-                if bullish_15_to_5:
-                    st.success(f"एकूण {len(bullish_15_to_5)} Bullish स्टॉक्स")
-                    st.dataframe(
-                        pd.DataFrame(bullish_15_to_5),
-                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                else:
-                    st.info("सध्या कोणताही Bullish स्टॉक आढळला नाही.")
-
-            with col_s:
-                st.markdown("### 🔴 Bearish स्टॉक्सची यादी")
-                if bearish_15_to_5:
-                    st.error(f"एकूण {len(bearish_15_to_5)} Bearish स्टॉक्स")
-                    st.dataframe(
-                        pd.DataFrame(bearish_15_to_5),
-                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                        use_container_width=True,
-                        hide_index=True
-                    )
-                else:
-                    st.info("सध्या कोणताही Bearish स्टॉक आढळला नाही.")
-
-            st.divider()
-            st.subheader("🕯️ 1D Candlestick + 5m फॉलो-अप कन्फर्मेशन स्टॉक्स")
-            if matches:
-                st.success(f"🎉 एकूण {len(matches)} स्टॉक्समध्ये पॅटर्न + 5m कन्फर्मेशन सापडले!")
-                st.dataframe(
-                    pd.DataFrame(matches),
-                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                    use_container_width=True,
-                    hide_index=True
-                )
-            else:
-                st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही. किमान व्हॉल्यूम थोडा कमी करून तपासा.")
-
-# ==============================================================================
 # TAB 3: NIFTY 500 EXACT SCREENER (5-RULE TECHNICAL SETUP)
 # ==============================================================================
 with tab_n500:
@@ -848,9 +1333,8 @@ with tab_n500:
             min_turnover_cr = st.number_input("Min Turnover (₹ Cr)", min_value=0.1, value=5.0, step=1.0, key="n500_turn")
             exclude_bearish = st.checkbox("Bearish News वगळा", value=True, key="n500_bear")
 
-    n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
-    n500_list = load_stock_universe(n500_csv)
-    st.caption(f"Loaded Nifty 500 Stocks: {len(n500_list)} ({n500_csv})")
+    n500_list = n500_universe
+    st.caption(f"Loaded Nifty 500 Stocks: {len(n500_list)} ({n500_csv_path})")
 
     if st.button("🔍 Scan Nifty 500", type="primary", key="n500_scan_btn"):
         current_store = load_store()
@@ -935,7 +1419,7 @@ with tab_news:
 
     col_n1, col_n2 = st.columns([2, 1])
     with col_n1:
-        news_limit = st.slider("किती F&O स्टॉक्सच्या सोमवार ते रविवार बातम्या तपासायच्या?", 20, len(stock_list), min(60, len(stock_list)), 10)
+        news_limit = st.slider("किती F&O स्टॉक्सच्या सोमवार ते रविवार बातम्या तपासायच्या?", 20, len(fno_list), min(60, len(fno_list)), 10)
     with col_n2:
         sentiment_choice = st.selectbox("Sentiment Filter", ["All (Bullish, Bearish & Neutral)", "Bullish Only", "Bearish Only"])
 
@@ -953,7 +1437,7 @@ with tab_news:
                 )
             st.divider()
 
-        target_stocks = stock_list[:news_limit]
+        target_stocks = fno_list[:news_limit]
         for idx, (_, short_name, sector) in enumerate(target_stocks):
             status_n.text(f"Fetching Mon–Sun news: {short_name} ({idx + 1}/{len(target_stocks)})")
             news_items = fetch_stock_news(short_name, days_window=7)
