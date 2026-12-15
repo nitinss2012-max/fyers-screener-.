@@ -287,10 +287,6 @@ def load_stock_universe(csv_path: str = "nifty500_stocks.csv") -> list:
 
 
 def build_deduplicated_combined_universe(fno_list, n500_list):
-    """
-    Merges F&O and Nifty 500 lists without duplicating stocks that appear in both.
-    Preserves source tag (F&O + N500 / F&O / Nifty 500).
-    """
     fno_map = {sym: (sym, sname, sec) for sym, sname, sec in fno_list}
     n500_map = {sym: (sym, sname, sec) for sym, sname, sec in n500_list}
 
@@ -345,6 +341,185 @@ def compute_rsi(series, period=14):
     rs = avg_gain / avg_loss.replace(0, float("nan"))
     rsi = 100 - (100 / (1 + rs))
     return rsi.fillna(50.0)
+
+
+def detect_candle_pattern_on_bar(c_prev, c_cur):
+    """Detects Bullish or Bearish candlestick pattern on a candle (c_cur) relative to c_prev."""
+    o0, cl0 = float(c_prev["open"]), float(c_prev["close"])
+    o1, h1, l1, cl1 = float(c_cur["open"]), float(c_cur["high"]), float(c_cur["low"]), float(c_cur["close"])
+
+    total_range = h1 - l1
+    if total_range <= 0:
+        return None, None
+
+    body = abs(cl1 - o1)
+    upper_wick = h1 - max(o1, cl1)
+    lower_wick = min(o1, cl1) - l1
+    body_ratio = body / total_range
+
+    # Bullish Patterns
+    if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0) and (cl1 >= o0) and (body_ratio >= 0.45):
+        return "Bullish", "Bullish Engulfing"
+    if (lower_wick >= max(body * 1.8, total_range * 0.45)) and (upper_wick <= total_range * 0.25) and (cl1 >= o1):
+        return "Bullish", "Hammer / Pin Bar"
+    if (cl1 > o1) and (body_ratio >= 0.72):
+        return "Bullish", "Bullish Marubozu"
+
+    # Bearish Patterns
+    if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0) and (cl1 <= o0) and (body_ratio >= 0.45):
+        return "Bearish", "Bearish Engulfing"
+    if (upper_wick >= max(body * 1.8, total_range * 0.45)) and (lower_wick <= total_range * 0.25) and (cl1 <= o1):
+        return "Bearish", "Shooting Star / Inverted Pin"
+    if (cl1 < o1) and (body_ratio >= 0.72):
+        return "Bearish", "Bearish Marubozu"
+
+    return None, None
+
+
+def detect_index_level_events(
+    fyers,
+    index_label,
+    index_symbol,
+    oi_summary=None,
+    lookback_days=5,
+    tol_pct=0.12,
+    round_step=100,
+):
+    """
+    निफ्टी, बँकनिफ्टी आणि सेन्सेक्ससाठी:
+    १) मागील ५ दिवसांचे Open, High, Low, Close लेव्हल्स
+    २) Major Levels: राऊंड फिगर लेव्हल्स (उदा. 100/500 पॉइंट्स), Pivot Point / R1 / S1, तसेच OI Support 1 व Resistance 1
+    ३) ताज्या 5m कॅन्डलवर या लेव्हलला Support (बाउन्स), Resistance (रिजेक्शन), Breakout, Breakdown किंवा Bullish/Bearish Candlestick Pattern तपासतो.
+    """
+    df_d = get_candles(fyers, index_symbol, "D", 20)
+    df_5m = get_candles(fyers, index_symbol, "5", 5)
+
+    if df_d.empty or df_5m.empty or len(df_5m) < 5:
+        return []
+
+    last_5m_date = df_5m["datetime"].dt.date.iloc[-1]
+    prev_daily = df_d[df_d["datetime"].dt.date < last_5m_date].tail(lookback_days)
+    if prev_daily.empty:
+        prev_daily = df_d.iloc[:-1].tail(lookback_days)
+
+    levels = []
+
+    # १) मागील प्रत्येक दिवसाचे Open, High, Low, Close लेव्हल्स
+    for _, row in prev_daily.iterrows():
+        d_str = row["datetime"].strftime("%d-%b")
+        levels.append((f"{d_str} High", round(float(row["high"]), 2)))
+        levels.append((f"{d_str} Low", round(float(row["low"]), 2)))
+        levels.append((f"{d_str} Close", round(float(row["close"]), 2)))
+        levels.append((f"{d_str} Open", round(float(row["open"]), 2)))
+
+    # २) Major Levels: Previous Day Classic Pivot, R1, S1, R2, S2
+    if not prev_daily.empty:
+        y_row = prev_daily.iloc[-1]
+        yh, yl, yc = float(y_row["high"]), float(y_row["low"]), float(y_row["close"])
+        pp = (yh + yl + yc) / 3.0
+        r1 = 2 * pp - yl
+        s1 = 2 * pp - yh
+        r2 = pp + (yh - yl)
+        s2 = pp - (yh - yl)
+        levels.extend([
+            ("Major Pivot (PP)", round(pp, 2)),
+            ("Major Resistance R1", round(r1, 2)),
+            ("Major Support S1", round(s1, 2)),
+            ("Major Resistance R2", round(r2, 2)),
+            ("Major Support S2", round(s2, 2)),
+        ])
+
+    # ३) Major OI Support & Resistance (जर उपलब्ध असतील तर)
+    if oi_summary:
+        if oi_summary.get("resistance_1"):
+            levels.append(("Major OI Resistance 1", round(float(oi_summary["resistance_1"]), 2)))
+        if oi_summary.get("support_1"):
+            levels.append(("Major OI Support 1", round(float(oi_summary["support_1"]), 2)))
+
+    c_prev = df_5m.iloc[-2]
+    c_cur = df_5m.iloc[-1]
+
+    cur_open = float(c_cur["open"])
+    cur_high = float(c_cur["high"])
+    cur_low = float(c_cur["low"])
+    cur_close = float(c_cur["close"])
+    prev_close = float(c_prev["close"])
+    bar_time = c_cur["datetime"].strftime("%d-%b %H:%M")
+
+    # ४) Psychological Round Major Levels (उदा. 24500, 52000, 81000)
+    nearest_round = round(cur_close / round_step) * round_step
+    for step_mult in (-1, 0, 1):
+        rlvl = float(nearest_round + step_mult * round_step)
+        if rlvl > 0:
+            levels.append((f"Major Round Level ({int(rlvl)})", rlvl))
+
+    pat_bias, pat_name = detect_candle_pattern_on_bar(c_prev, c_cur)
+
+    # समान किंमतीच्या जवळच्या लेव्हल्स एकत्र करणे जेणेकरून डुप्लिकेट अलर्ट टाळता येतील
+    dedup_levels = []
+    seen_vals = []
+    for lbl, val in levels:
+        if any(abs(val - sv) / max(sv, 1.0) * 100.0 <= 0.02 for sv in seen_vals):
+            # जर त्याच किमतीवर दुसरे नाव असेल तर आधीच्या नावात जोडा
+            for idx_l, (old_lbl, old_val) in enumerate(dedup_levels):
+                if abs(val - old_val) / max(old_val, 1.0) * 100.0 <= 0.02:
+                    if lbl not in old_lbl:
+                        dedup_levels[idx_l] = (f"{old_lbl} / {lbl}", old_val)
+                    break
+        else:
+            seen_vals.append(val)
+            dedup_levels.append((lbl, val))
+
+    events = []
+    for lbl, lvl in dedup_levels:
+        if lvl <= 0:
+            continue
+        tol_pts = lvl * (tol_pct / 100.0)
+
+        # A) Breakout (लेव्हलच्या खाली क्लोज होता आणि आता लेव्हलच्या वर क्लोज दिला)
+        is_breakout = (prev_close <= lvl) and (cur_close > lvl + tol_pts * 0.15) and (cur_close > cur_open)
+        # B) Breakdown (लेव्हलच्या वर क्लोज होता आणि आता लेव्हलच्या खाली क्लोज दिला)
+        is_breakdown = (prev_close >= lvl) and (cur_close < lvl - tol_pts * 0.15) and (cur_close < cur_open)
+        # C) Support Bounce (कॅन्डलचा Low लेव्हलला स्पर्श/जवळ आला आणि Close लेव्हलच्या वर राहिला)
+        is_support = (abs(cur_low - lvl) <= tol_pts) and (cur_close >= lvl) and (cur_close >= cur_open)
+        # D) Resistance Rejection (कॅन्डलचा High लेव्हलला स्पर्श/जवळ गेला आणि Close लेव्हलच्या खाली राहिला)
+        is_resistance = (abs(cur_high - lvl) <= tol_pts) and (cur_close <= lvl) and (cur_close <= cur_open)
+        # E) लेव्हलजवळ Bullish किंवा Bearish Candlestick Pattern
+        at_level = (abs(cur_low - lvl) <= tol_pts) or (abs(cur_high - lvl) <= tol_pts) or (abs(cur_close - lvl) <= tol_pts)
+        has_pattern_at_level = at_level and (pat_name is not None)
+
+        action_tags = []
+        signal_dir = None
+
+        if is_breakout:
+            action_tags.append("🚀 Level Breakout")
+            signal_dir = "🟢 Bullish"
+        if is_breakdown:
+            action_tags.append("🔻 Level Breakdown")
+            signal_dir = "🔴 Bearish"
+        if is_support and not is_breakout:
+            action_tags.append("🛡️ Support Hold / Bounce")
+            signal_dir = "🟢 Bullish"
+        if is_resistance and not is_breakdown:
+            action_tags.append("🧱 Resistance Rejection")
+            signal_dir = "🔴 Bearish"
+        if has_pattern_at_level:
+            action_tags.append(f"🕯️ {pat_name}")
+            if signal_dir is None:
+                signal_dir = "🟢 Bullish" if pat_bias == "Bullish" else "🔴 Bearish"
+
+        if action_tags and signal_dir:
+            events.append({
+                "Index": index_label,
+                "Signal": signal_dir,
+                "Time": bar_time,
+                "Spot_Close": round(cur_close, 2),
+                "Level_Name": lbl,
+                "Level_Price": lvl,
+                "Action_&_Pattern": " + ".join(action_tags),
+            })
+
+    return events
 
 
 def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
@@ -1027,49 +1202,70 @@ n500_list = load_stock_universe(n500_csv)
 merged_unique_list = build_deduplicated_combined_universe(fno_list, n500_list)
 st.caption(f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}")
 
-# टॅब २ व टॅब ३ एकत्र करून Combined Screener तयार केला आहे
 tab_indices, tab_combined_screener, tab_news = st.tabs([
-    "📈 Nifty, BankNifty & Sensex (OI Support & Resistance)",
+    "📈 Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
     "⚡🎯 Combined FnO + Nifty 500 Screener (Unique Stocks)",
     "📰 Stock Market News (Mon–Sun)",
 ])
 
+# ==============================================================================
+# TAB 1: NIFTY, BANKNIFTY, SENSEX - OI S&R + PREV DAY OHLC / MAJOR LEVEL ALERTS
+# ==============================================================================
 with tab_indices:
-    st.subheader("📈 Nifty 50, BankNifty & Sensex — Change in OI Support & Resistance")
-    st.caption("Call Change in OI (Call Writing) वरून Strong Resistance आणि Put Change in OI (Put Writing) वरून Strong Support दर १५ मिनिटांनी ऑटोमॅटिक अपडेट होतो.")
+    st.subheader("📈 Nifty 50, BankNifty & Sensex — OI Support/Resistance व Level Breakout/Pattern Alerts")
+    st.caption(
+        "मागील दिवसांचे Open, High, Low, Close लेव्हल्स तसेच Major Levels (Pivot, R1/S1, OI S&R, Round Levels) वर "
+        "Support, Resistance, Breakout, Breakdown किंवा Bullish/Bearish Candlestick Pattern बनल्यास लगेच अलर्ट मिळतो."
+    )
 
     col_oi1, col_oi2, col_oi3 = st.columns([2, 1, 1])
     with col_oi1:
-        auto_refresh_15m = st.toggle("🔄 दर १५ मिनिटांनी ऑटो-अपडेट सुरू ठेवा (Auto-Refresh every 15 mins)", value=True)
+        auto_refresh_15m = st.toggle("🔄 दर ५ मिनिटांनी इंडेक्स लेव्हल व पॅटर्न ऑटो-स्कॅन सुरू ठेवा", value=True)
     with col_oi2:
         strike_depth = st.selectbox("Strikes Range (±)", [8, 10, 12, 15], index=2)
     with col_oi3:
-        manual_oi_refresh = st.button("⚡ आताच अपडेट करा", use_container_width=True)
+        manual_oi_refresh = st.button("⚡ आताच अपडेट व चेक करा", use_container_width=True)
 
-    @st.fragment(run_every=900 if auto_refresh_15m else None)
+    lvl_c1, lvl_c2, lvl_c3 = st.columns(3)
+    with lvl_c1:
+        idx_lookback_days = st.slider("मागील किती दिवसांचे OHLC लेव्हल्स तपासायचे?", 1, 10, 5, 1)
+    with lvl_c2:
+        idx_level_tol_pct = st.slider("लेव्हल जवळील अंतर मर्यादा (%)", 0.05, 0.50, 0.12, 0.01)
+    with lvl_c3:
+        send_idx_push = st.checkbox("📲 इंडेक्स लेव्हल/पॅटर्न अलर्ट Telegram + Mobile वर पाठवा", value=True)
+
+    @st.fragment(run_every=300 if auto_refresh_15m else None)
     def render_indices_oi_dashboard():
         current_store = load_store()
         active_token = current_store.get("access_token", "").strip()
         active_cid = current_store.get("client_id", "").strip()
+        tg_tok_i = current_store.get("telegram_bot_token", "").strip()
+        tg_cid_i = current_store.get("telegram_chat_id", "").strip()
+        ntfy_i = current_store.get("ntfy_topic", "").strip()
         now_label = datetime.now(IST).strftime("%d-%b-%Y %I:%M:%S %p IST")
 
         if not active_token or not active_cid:
-            st.warning("⚠️ Live Option Chain डेटा मिळवण्यासाठी कृपया वर जाऊन Fyers Access Token जनरेट करा.")
+            st.warning("⚠️ Live डेटा मिळवण्यासाठी कृपया वर जाऊन Fyers Access Token जनरेट करा.")
             return
 
-        st.info(f"🕒 शेवटचा अपडेट: **{now_label}** (पुढील ऑटो-अपडेट १५ मिनिटांनी)")
+        st.info(f"🕒 शेवटचा अपडेट: **{now_label}** (दर ५ मिनिटांनी ऑटो-अपडेट)")
         fyers_oi = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
 
         indices_config = [
-            ("NIFTY 50", "NSE:NIFTY50-INDEX"),
-            ("BANKNIFTY", "NSE:NIFTYBANK-INDEX"),
-            ("SENSEX", "BSE:SENSEX-INDEX"),
+            ("NIFTY 50", "NSE:NIFTY50-INDEX", 100),
+            ("BANKNIFTY", "NSE:NIFTYBANK-INDEX", 500),
+            ("SENSEX", "BSE:SENSEX-INDEX", 500),
         ]
 
         cols = st.columns(3)
         detailed_tables = {}
+        all_index_events = []
 
-        for idx_i, (label, sym) in enumerate(indices_config):
+        alert_st = load_alert_state()
+        sent_set_i = set(alert_st.get("sent_keys", []))
+        idx_alerts_sent = 0
+
+        for idx_i, (label, sym, r_step) in enumerate(indices_config):
             with cols[idx_i]:
                 st.markdown(f"### {label}")
                 summary, err = fetch_index_oi_sr(fyers_oi, sym, strike_count=strike_depth)
@@ -1090,6 +1286,53 @@ with tab_indices:
                     st.caption(f"Chg OI PCR: **{summary['pcr_chg']}** | Total CE Chg: {summary['total_ce_chg']:+,} | PE Chg: {summary['total_pe_chg']:+,}")
                     detailed_tables[label] = summary["df_oc"]
 
+                # इंडेक्स लेव्हल व कॅन्डलस्टिक पॅटर्न तपासणी
+                ev_list = detect_index_level_events(
+                    fyers=fyers_oi,
+                    index_label=label,
+                    index_symbol=sym,
+                    oi_summary=summary,
+                    lookback_days=idx_lookback_days,
+                    tol_pct=idx_level_tol_pct,
+                    round_step=r_step,
+                )
+                for ev in ev_list:
+                    all_index_events.append(ev)
+                    if send_idx_push:
+                        d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
+                        tg_msg = (
+                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>\n"
+                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}\n"
+                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})\n"
+                            f"Trigger: {ev['Action_&_Pattern']}"
+                        )
+                        p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
+                        p_body = f"Spot {ev['Spot_Close']} | {ev['Action_&_Pattern']} ({ev['Time']})"
+                        a_row = {
+                            "time": datetime.now(IST).strftime("%I:%M:%S %p"),
+                            "stock": ev["Index"],
+                            "bias": ev["Signal"],
+                            "ltp": ev["Spot_Close"],
+                            "detail": f"{ev['Level_Name']} ({ev['Level_Price']}) — {ev['Action_&_Pattern']}",
+                        }
+                        if dispatch_unique_notification(d_key, tg_tok_i, tg_cid_i, ntfy_i, tg_msg, p_title, p_body, a_row, sent_set_i, alert_st):
+                            idx_alerts_sent += 1
+
+        alert_st["sent_keys"] = list(sent_set_i)
+        save_alert_state(alert_st)
+
+        st.divider()
+        st.subheader("🚨 Nifty, BankNifty & Sensex — Level Support / Breakout / Candlestick Pattern Alerts")
+        if idx_alerts_sent > 0:
+            st.success(f"📲 {idx_alerts_sent} नवीन इंडेक्स लेव्हल/पॅटर्न अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
+
+        if all_index_events:
+            df_ev = pd.DataFrame(all_index_events)
+            st.success(f"🔔 सध्या {len(df_ev)} लेव्हल/पॅटर्न अलर्ट्स सक्रिय आहेत:")
+            st.dataframe(df_ev, use_container_width=True, hide_index=True)
+        else:
+            st.info("सध्या कोणत्याही इंडेक्समध्ये मागील दिवसाच्या OHLC किंवा Major लेव्हलवर नवीन ब्रेकआउट/सपोर्ट किंवा कॅन्डल पॅटर्न ट्रिगर झालेला नाही.")
+
         if detailed_tables:
             st.divider()
             st.markdown("#### 📊 Strike-wise Change in OI तक्ता")
@@ -1100,6 +1343,9 @@ with tab_indices:
 
     render_indices_oi_dashboard()
 
+# ==============================================================================
+# TAB 2: COMBINED FnO + NIFTY 500 SCREENER (DEDUPLICATED)
+# ==============================================================================
 with tab_combined_screener:
     st.subheader("⚡🎯 एकत्रित FnO + Nifty 500 Screener (डबल नावे वगळून)")
     st.caption("F&O आणि Nifty 500 मधील समान स्टॉक्सची नावे एकदाच घेऊन पॅरामीटर्समध्ये बसणारे स्टॉक्स शोधतो आणि त्यांचे Telegram व मोबाईल नोटिफिकेशन पाठवतो.")
@@ -1123,7 +1369,7 @@ with tab_combined_screener:
     with p4:
         pre_min_rsi = st.slider("5m RSI थ्रेशोल्ड", 50.0, 65.0, 52.0, 1.0)
 
-    with st.expander("🎯 5-Rule Technical Setup Parameters (मागील टॅब ३ चे पॅरामीटर्स)", expanded=False):
+    with st.expander("🎯 5-Rule Technical Setup Parameters", expanded=False):
         c1, c2, c3 = st.columns(3)
         with c1:
             min_price = st.number_input("Min Price (₹)", min_value=1.0, value=50.0, step=10.0, key="comb_min_p")
@@ -1189,7 +1435,7 @@ with tab_combined_screener:
 
         st_data = load_alert_state()
         if st_data.get("alerts"):
-            with st.expander("📋 आज पाठवलेले बॅकग्राउंड अलर्ट्स (Telegram & Mobile)", expanded=False):
+            with st.expander("📋 आज पाठवलेले सर्व अलर्ट्स (Index + Stocks)", expanded=False):
                 st.dataframe(pd.DataFrame(st_data["alerts"]), use_container_width=True, hide_index=True)
 
     background_alert_watcher()
