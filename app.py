@@ -1134,12 +1134,9 @@ def run_index_background_alerts(fyers, tg_token, tg_chat_id, ntfy_topic, state, 
             for ev in ev_list:
                 d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
                 tg_msg = (
-                    f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>
-"
-                    f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}
-"
-                    f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})
-"
+                    f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>\n"
+                    f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}\n"
+                    f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})\n"
                     f"Trigger: {ev['Action_&_Pattern']}"
                 )
                 p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
@@ -1216,12 +1213,9 @@ def run_background_alert_cycle(
                     bm_bias = "Bullish" if bm_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{bm_bias}|BigMover"
                     tg_text = (
-                        f"<b>🔥 {bm_hit['Signal']}: {short_name}</b> ({sector})
-"
-                        f"LTP: <b>₹{bm_hit['LTP']}</b> ({bm_hit['Chg_%']:+}%) | Time: {bm_hit['Time']}
-"
-                        f"Setup: {bm_hit['Setup']}
-"
+                        f"<b>🔥 {bm_hit['Signal']}: {short_name}</b> ({sector})\n"
+                        f"LTP: <b>₹{bm_hit['LTP']}</b> ({bm_hit['Chg_%']:+}%) | Time: {bm_hit['Time']}\n"
+                        f"Setup: {bm_hit['Setup']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"{bm_hit['Signal']}: {short_name} ({bm_hit['Chg_%']:+}%)"
@@ -1252,12 +1246,9 @@ def run_background_alert_cycle(
                     p_bias = "Bullish" if pre_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{p_bias}|PreMom|{pre_hit['Time']}"
                     tg_text = (
-                        f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})
-"
-                        f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}
-"
-                        f"Setup: {pre_hit['Setup']}
-"
+                        f"<b>⚡ {pre_hit['Signal']} Alert: {short_name}</b> ({sector})\n"
+                        f"LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
+                        f"Setup: {pre_hit['Setup']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"{pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
@@ -1284,12 +1275,9 @@ def run_background_alert_cycle(
                         dedup_key = f"{short_name}|{bias}|{tag_type}|{trig_time or op_info}"
                         detail_str = f"5m Confirm: {trig_time}" if confirmed else f"15m->5m: {op_info}"
                         tg_text = (
-                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})
-"
-                            f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>
-"
-                            f"Pattern: {pattern_name} | {detail_str}
-"
+                            f"<b>{'🟢 Bullish' if bias == 'Bullish' else '🔴 Bearish'} Alert: {short_name}</b> ({sector})\n"
+                            f"LTP: <b>₹{ltp}</b> | 1D Vol: <b>{rel_vol}x</b>\n"
+                            f"Pattern: {pattern_name} | {detail_str}\n"
                             f"<a href='{tv_link}'>Open Chart</a>"
                         )
                         push_title = f"{'BULLISH' if bias == 'Bullish' else 'BEARISH'}: {short_name} ₹{ltp}"
@@ -1319,12 +1307,9 @@ def run_background_alert_cycle(
                     dedup_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
                     detail_str = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
                     tg_text = (
-                        f"<b>🎯 5-Rule Setup Match: {short_name}</b> ({sector})
-"
-                        f"Close: <b>₹{n_row['Close']}</b> | {detail_str}
-"
-                        f"RSI: {n_row['RSI_Yest_to_Now']}
-"
+                        f"<b>🎯 5-Rule Setup Match: {short_name}</b> ({sector})\n"
+                        f"Close: <b>₹{n_row['Close']}</b> | {detail_str}\n"
+                        f"RSI: {n_row['RSI_Yest_to_Now']}\n"
                         f"<a href='{tv_link}'>Open Chart</a>"
                     )
                     push_title = f"SETUP MATCH: {short_name} ₹{n_row['Close']}"
@@ -1390,7 +1375,6 @@ def _server_background_worker(universe_snapshot):
         except Exception:
             pass
 
-        # पुढच्या 5-मिनिटांच्या कँडल क्लोजपर्यंत (उदा. 9:20:05, 9:25:05...) थांबतो
         now_sec = datetime.now(IST)
         sleep_secs = 300 - ((now_sec.minute % 5) * 60 + now_sec.second) + 5
         if sleep_secs < 15:
@@ -1501,13 +1485,11 @@ n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "
 n500_list = load_stock_universe(n500_csv)
 merged_unique_list = build_deduplicated_combined_universe(fno_list, n500_list)
 
-# सर्व्हरवरील पर्सिस्टंट बॅकग्राउंड वर्कर सुरू करणे (स्क्रीन बंद असली तरी चालत राहतो)
 start_persistent_bg_worker(tuple(merged_unique_list))
 cur_alert_st = load_alert_state()
 last_bg_info = cur_alert_st.get("last_bg_run") or "प्रतीक्षेत (मार्केट वेळेत दर ५ मिनिटांनी चालतो)"
 st.caption(
-    f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}  
-"
+    f"F&O: {len(fno_list)} | Nifty 500: {len(n500_list)} | एकत्रित युनिक स्टॉक्स (डबल नावे वगळून): {len(merged_unique_list)}  \n"
     f"🤖 Background Worker स्थिती: **{'सक्रिय (Screen Off मध्येही चालू)' if store.get('bg_worker_enabled', True) else 'बंद'}** | शेवटचा बॅकग्राउंड स्कॅन: **{last_bg_info}**"
 )
 
@@ -1583,13 +1565,11 @@ with tab_indices:
                 else:
                     st.metric(label="Spot LTP", value=f"{summary['spot']:,.2f}", delta=summary["trend"])
                     res_msg = (
-                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  
-"
+                        f"🔴 **Resistance 1:** {int(summary['resistance_1']):,}  \n"
                         f"(CE Chg OI: {summary['res1_chg_oi']:+,} | R2: {int(summary['resistance_2']):,})"
                     )
                     sup_msg = (
-                        f"🟢 **Support 1:** {int(summary['support_1']):,}  
-"
+                        f"🟢 **Support 1:** {int(summary['support_1']):,}  \n"
                         f"(PE Chg OI: {summary['sup1_chg_oi']:+,} | S2: {int(summary['support_2']):,})"
                     )
                     st.error(res_msg)
@@ -1611,12 +1591,9 @@ with tab_indices:
                     if send_idx_push:
                         d_key = f"IDX|{ev['Index']}|{ev['Level_Name']}|{ev['Action_&_Pattern']}|{ev['Time']}"
                         tg_msg = (
-                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>
-"
-                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}
-"
-                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})
-"
+                            f"<b>{ev['Signal']} Index Alert: {ev['Index']}</b>\n"
+                            f"Spot: <b>{ev['Spot_Close']}</b> | Time: {ev['Time']}\n"
+                            f"Level: <b>{ev['Level_Name']}</b> ({ev['Level_Price']})\n"
                             f"Trigger: {ev['Action_&_Pattern']}"
                         )
                         p_title = f"{ev['Signal']} {ev['Index']}: {ev['Level_Name']}"
@@ -1826,12 +1803,9 @@ with tab_combined_screener:
                                 if notify_on_scan:
                                     d_key = f"{short_name}|{'Bullish' if bm_is_bull else 'Bearish'}|BigMover"
                                     t_html = (
-                                        f"<b>🔥 {bm_hit['Signal']}: {short_name}</b> ({src_tag})
-"
-                                        f"LTP: <b>₹{bm_hit['LTP']}</b> ({bm_hit['Chg_%']:+}%) | Time: {bm_hit['Time']}
-"
-                                        f"Setup: {bm_hit['Setup']}
-<a href='{tv_url}'>Open Chart</a>"
+                                        f"<b>🔥 {bm_hit['Signal']}: {short_name}</b> ({src_tag})\n"
+                                        f"LTP: <b>₹{bm_hit['LTP']}</b> ({bm_hit['Chg_%']:+}%) | Time: {bm_hit['Time']}\n"
+                                        f"Setup: {bm_hit['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
                                     )
                                     a_row = {
                                         "time": datetime.now(IST).strftime("%I:%M:%S %p"),
@@ -1880,12 +1854,9 @@ with tab_combined_screener:
                                 if notify_on_scan:
                                     d_key = f"{short_name}|{'Bullish' if p_is_bull else 'Bearish'}|PreMom|{p_hit['Time']}"
                                     t_html = (
-                                        f"<b>⚡ {p_hit['Signal']}: {short_name}</b> ({src_tag})
-"
-                                        f"LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}
-"
-                                        f"Setup: {p_hit['Setup']}
-<a href='{tv_url}'>Open Chart</a>"
+                                        f"<b>⚡ {p_hit['Signal']}: {short_name}</b> ({src_tag})\n"
+                                        f"LTP: <b>₹{p_hit['LTP']}</b> | VWAP: ₹{p_hit['VWAP']} | Time: {p_hit['Time']}\n"
+                                        f"Setup: {p_hit['Setup']}\n<a href='{tv_url}'>Open Chart</a>"
                                     )
                                     a_row = {
                                         "time": datetime.now(IST).strftime("%I:%M:%S %p"),
@@ -1916,11 +1887,8 @@ with tab_combined_screener:
                                 d_key = f"{short_name}|5RuleSetup|{n_row['Support_EMA']}|{n_row['Yest_Pattern']}"
                                 det_s = f"{n_row['Support_EMA']} | {n_row['Yest_Pattern']} | Vol {n_row['Vol_Spike_x']}x"
                                 t_html = (
-                                    f"<b>🎯 5-Rule Match: {short_name}</b> ({src_tag})
-"
-                                    f"Close: <b>₹{n_row['Close']}</b> | {det_s}
-RSI: {n_row['RSI_Yest_to_Now']}
-<a href='{tv_url}'>Open Chart</a>"
+                                    f"<b>🎯 5-Rule Match: {short_name}</b> ({src_tag})\n"
+                                    f"Close: <b>₹{n_row['Close']}</b> | {det_s}\nRSI: {n_row['RSI_Yest_to_Now']}\n<a href='{tv_url}'>Open Chart</a>"
                                 )
                                 a_row = {
                                     "time": datetime.now(IST).strftime("%I:%M:%S %p"),
@@ -2167,8 +2135,7 @@ with tab_news:
                 with st.expander(f"{item['Sentiment']} | {item['Stock']} ({item['Sector']})", expanded=False):
                     for n in item["All_News"]:
                         line_md = (
-                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  
-"
+                            f"- **{n['sentiment']}** ({n['published']} | *{n['source']}*): **{n['title']}**  \n"
                             f"  👉 [Read Full Article (English)]({n['eng_link']})"
                         )
                         st.markdown(line_md)
