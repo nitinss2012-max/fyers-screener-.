@@ -2258,221 +2258,370 @@ def _scan_single_stock_worker(item, params):
 
 
 
-def _detect_prior_window_drivers(df_d, lookback_days=14, bias="Bullish"):
+def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, bias_choice="दोन्ही", max_stocks=6):
     """
-    Analyzes the prior `lookback_days` (5 days or 14 days) leading up to the latest trading day
-    for Smart Money footprints, Candlestick patterns, and Chart patterns.
-    Returns (list_of_reasons, matched_signature_codes, score).
+    Uses Fyers bulk `quotes` API (50 symbols per request -> only ~15 lightweight calls for 723 stocks)
+    to quickly identify Top Gainers & Top Losers moving between `min_pct`% and `max_pct`%.
+    Returns up to `max_stocks` (<= 6) stocks to avoid history API rate limits.
     """
-    if df_d is None or df_d.empty or len(df_d) < lookback_days + 5:
-        return [], set(), 0.0
+    gainers = []
+    losers = []
+    chunk_size = 50
+    sym_to_item = {it[0]: it for it in stock_universe}
+    all_syms = [it[0] for it in stock_universe]
+
+    for i in range(0, len(all_syms), chunk_size):
+        batch = all_syms[i:i + chunk_size]
+        try:
+            res = fyers.quotes(data={"symbols": ",".join(batch)})
+            if res.get("s") == "ok" and isinstance(res.get("d"), list):
+                for entry in res["d"]:
+                    if entry.get("s") != "ok":
+                        continue
+                    sym_name = entry.get("n", "")
+                    v = entry.get("v", {}) or {}
+                    chp = v.get("chp")
+                    lp = float(v.get("lp") or 0.0)
+                    prev_c = float(v.get("prev_close_price") or 0.0)
+                    open_p = float(v.get("open_price") or 0.0)
+
+                    if chp is None and prev_c > 0 and lp > 0:
+                        chp = ((lp - prev_c) / prev_c) * 100.0
+                    if chp is None:
+                        continue
+                    chp = float(chp)
+
+                    # Also check intraday body % from open
+                    body_pct = ((lp - open_p) / open_p) * 100.0 if (open_p > 0 and lp > 0) else chp
+                    effective_pct = chp if abs(chp) >= abs(body_pct) else body_pct
+
+                    if min_pct <= abs(effective_pct) <= max_pct and sym_name in sym_to_item:
+                        item_tuple = sym_to_item[sym_name]
+                        rec = (abs(effective_pct), effective_pct, item_tuple)
+                        if effective_pct >= min_pct:
+                            gainers.append(rec)
+                        elif effective_pct <= -min_pct:
+                            losers.append(rec)
+        except Exception:
+            pass
+        time.sleep(0.08)
+
+    gainers.sort(key=lambda x: x[0], reverse=True)
+    losers.sort(key=lambda x: x[0], reverse=True)
+
+    selected = []
+    if bias_choice.startswith("फक्त Bullish"):
+        selected = [x[2] for x in gainers[:max_stocks]]
+    elif bias_choice.startswith("फक्त Bearish"):
+        selected = [x[2] for x in losers[:max_stocks]]
+    else:
+        half_g = max_stocks // 2
+        half_l = max_stocks - half_g
+        sel_g = [x[2] for x in gainers[:half_g]]
+        sel_l = [x[2] for x in losers[:half_l]]
+        selected = sel_g + sel_l
+        # Fill up to max_stocks if one side has fewer candidates
+        if len(selected) < max_stocks:
+            used = {x[0] for x in selected}
+            rem_pool = sorted(gainers[half_g:] + losers[half_l:], key=lambda x: x[0], reverse=True)
+            for _, _, it in rem_pool:
+                if it[0] not in used:
+                    selected.append(it)
+                    used.add(it[0])
+                    if len(selected) >= max_stocks:
+                        break
+
+    return selected[:max_stocks], len(gainers), len(losers)
+
+
+def _compute_parameter_fit_breakdown(df_d, lookback_days=14, bias="Bullish", min_pct=2.0, max_pct=10.0):
+    """
+    Calculates exact percentage fit (0% to 100%) for EACH individual parameter so the user can see
+    how strongly each stock satisfies every parameter in the table:
+      1. Momentum_Range_Fit_%  (How well the move fits the 2%–10% target band & close strength)
+      2. Smart_Money_Fit_%     (Institutional Volume Accumulation/Distribution, Liquidity Sweep, FVG)
+      3. Candlestick_Fit_%     (Engulfing, Hammer/Shooting Star, Marubozu, Harami in prior window)
+      4. Chart_Pattern_Fit_%   (Tight Box Compression, Higher Lows/Lower Highs, Double Top/Bottom, EMA Pullback)
+      5. Volume_Surge_Fit_%    (Today's volume expansion vs 20-day average)
+      6. Overall_Fit_%         (Weighted overall parameter match %)
+    Also returns detailed reasons list & signature codes.
+    """
+    if df_d is None or df_d.empty or len(df_d) < 6:
+        return {
+            "Momentum_Fit_%": 0.0,
+            "Smart_Money_Fit_%": 0.0,
+            "Candlestick_Fit_%": 0.0,
+            "Chart_Pattern_Fit_%": 0.0,
+            "Volume_Fit_%": 0.0,
+            "Overall_Fit_%": 0.0,
+            "reasons": [],
+            "codes": set(),
+            "param_summary": "",
+        }
 
     df = df_d.copy().reset_index(drop=True)
-    df["VOL_SMA_20"] = df["volume"].rolling(20, min_periods=5).mean()
+    df["VOL_SMA_20"] = df["volume"].rolling(20, min_periods=3).mean()
     df["EMA_20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["EMA_50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["RSI_14"] = compute_rsi(df["close"], 14)
 
-    # Prior window excluding today's candle (iloc[-1])
-    prior_df = df.iloc[-(lookback_days + 1):-1].reset_index(drop=True)
-    if len(prior_df) < 3:
-        return [], set(), 0.0
+    c_today = df.iloc[-1]
+    c_yest = df.iloc[-2]
+    prev_close = float(c_yest["close"])
+    t_open = float(c_today["open"])
+    t_high = float(c_today["high"])
+    t_low = float(c_today["low"])
+    t_close = float(c_today["close"])
+    t_vol = float(c_today["volume"])
+
+    day_chg = abs(((t_close - prev_close) / prev_close) * 100.0) if prev_close > 0 else 0.0
+    body_chg = abs(((t_close - t_open) / t_open) * 100.0) if t_open > 0 else 0.0
+    move_mag = max(day_chg, body_chg)
+    day_rng = t_high - t_low
+    close_pos = ((t_close - t_low) / day_rng) if day_rng > 0 else 0.5
+    dir_close_strength = close_pos if bias == "Bullish" else (1.0 - close_pos)
+
+    # 1. Momentum Parameter Fit % (2% to 10% ideal zone)
+    if min_pct <= move_mag <= max_pct:
+        band_pos = min((move_mag - min_pct) / max(max_pct - min_pct, 1.0), 1.0)
+        mom_fit = round(min(100.0, 65.0 + (band_pos * 20.0) + (dir_close_strength * 15.0)), 1)
+    elif move_mag > max_pct:
+        mom_fit = round(max(40.0, 85.0 - (move_mag - max_pct) * 5.0), 1)
+    else:
+        mom_fit = round(max(0.0, (move_mag / max(min_pct, 0.1)) * 60.0), 1)
+
+    # 2. Volume Surge Parameter Fit %
+    avg_vol_base = float(df["VOL_SMA_20"].iloc[-2]) if pd.notna(df["VOL_SMA_20"].iloc[-2]) and df["VOL_SMA_20"].iloc[-2] > 0 else float(df["volume"].iloc[:-1].mean())
+    vol_mult = round(t_vol / avg_vol_base, 2) if avg_vol_base > 0 else 1.0
+    vol_fit = round(min(100.0, max(15.0, (vol_mult / 2.2) * 100.0)), 1)
+
+    # Prior window excluding today's candle
+    eff_lb = min(lookback_days, len(df) - 2)
+    prior_df = df.iloc[-(eff_lb + 1):-1].reset_index(drop=True)
 
     reasons = []
     codes = set()
-    score = 0.0
+    sm_fit = 0.0
+    cdl_fit = 0.0
+    cht_fit = 0.0
 
-    # --- 1. SMART MONEY FOOTPRINTS (Accumulation / Distribution / Liquidity Sweep / FVG / Block Vol) ---
-    avg_vol_base = float(df["VOL_SMA_20"].iloc[-2]) if pd.notna(df["VOL_SMA_20"].iloc[-2]) and df["VOL_SMA_20"].iloc[-2] > 0 else float(prior_df["volume"].mean())
-    max_vol_row = prior_df.loc[prior_df["volume"].idxmax()]
-    max_vol_ratio = round(float(max_vol_row["volume"]) / avg_vol_base, 2) if avg_vol_base > 0 else 1.0
-    max_vol_date = max_vol_row["datetime"].strftime("%d-%b")
+    if len(prior_df) >= 2:
+        # --- 3. SMART MONEY FOOTPRINTS FIT % ---
+        sm_points = 0.0
+        max_vol_row = prior_df.loc[prior_df["volume"].idxmax()]
+        prior_max_vol_r = round(float(max_vol_row["volume"]) / avg_vol_base, 2) if avg_vol_base > 0 else 1.0
+        max_vol_date = max_vol_row["datetime"].strftime("%d-%b")
 
-    if max_vol_ratio >= 1.6:
-        if bias == "Bullish" and float(max_vol_row["close"]) >= float(max_vol_row["open"]):
-            reasons.append(f"🏦 Smart Money Accumulation: {max_vol_date} रोजी {max_vol_ratio}x व्हॉल्यूमसह Institutional Buying")
-            codes.add("SM_VOL_BUY")
-            score += 25.0 + min(max_vol_ratio * 4, 15.0)
-        elif bias == "Bearish" and float(max_vol_row["close"]) <= float(max_vol_row["open"]):
-            reasons.append(f"🏦 Smart Money Distribution: {max_vol_date} रोजी {max_vol_ratio}x व्हॉल्यूमसह Institutional Selling")
-            codes.add("SM_VOL_SELL")
-            score += 25.0 + min(max_vol_ratio * 4, 15.0)
+        if prior_max_vol_r >= 1.35:
+            if bias == "Bullish" and float(max_vol_row["close"]) >= float(max_vol_row["open"]):
+                reasons.append(f"🏦 Smart Money Accumulation ({max_vol_date}: {prior_max_vol_r}x Vol)")
+                codes.add("SM_VOL_BUY")
+                sm_points += min(45.0, 25.0 + prior_max_vol_r * 8.0)
+            elif bias == "Bearish" and float(max_vol_row["close"]) <= float(max_vol_row["open"]):
+                reasons.append(f"🏦 Smart Money Distribution ({max_vol_date}: {prior_max_vol_r}x Vol)")
+                codes.add("SM_VOL_SELL")
+                sm_points += min(45.0, 25.0 + prior_max_vol_r * 8.0)
 
-    # Liquidity Sweep (Stop-hunt below support or above resistance followed by reversal close)
-    prior_min_low = float(prior_df["low"].min())
-    prior_max_high = float(prior_df["high"].max())
-    for idx_r in range(1, len(prior_df)):
-        r_prev = prior_df.iloc[idx_r - 1]
-        r_cur = prior_df.iloc[idx_r]
-        rng = float(r_cur["high"]) - float(r_cur["low"])
-        if rng <= 0:
-            continue
-        body = abs(float(r_cur["close"]) - float(r_cur["open"]))
-        lower_wick = min(float(r_cur["open"]), float(r_cur["close"])) - float(r_cur["low"])
-        upper_wick = float(r_cur["high"]) - max(float(r_cur["open"]), float(r_cur["close"]))
-        d_lbl = r_cur["datetime"].strftime("%d-%b")
+        prior_min_low = float(prior_df["low"].min())
+        prior_max_high = float(prior_df["high"].max())
+        for idx_r in range(1, len(prior_df)):
+            r_prev = prior_df.iloc[idx_r - 1]
+            r_cur = prior_df.iloc[idx_r]
+            rng = float(r_cur["high"]) - float(r_cur["low"])
+            if rng <= 0:
+                continue
+            body = abs(float(r_cur["close"]) - float(r_cur["open"]))
+            lw = min(float(r_cur["open"]), float(r_cur["close"])) - float(r_cur["low"])
+            uw = float(r_cur["high"]) - max(float(r_cur["open"]), float(r_cur["close"]))
+            d_lbl = r_cur["datetime"].strftime("%d-%b")
 
-        if bias == "Bullish" and float(r_cur["low"]) <= prior_min_low * 1.002 and lower_wick >= max(body * 1.3, rng * 0.42) and float(r_cur["close"]) > float(r_prev["low"]):
-            reasons.append(f"💧 Smart Money Liquidity Sweep (Sell-side Stop Hunt): {d_lbl} रोजी लो खाली स्वीप करून वर क्लोजिंग")
-            codes.add("SM_SWEEP_BULL")
-            score += 24.0
-            break
-        if bias == "Bearish" and float(r_cur["high"]) >= prior_max_high * 0.998 and upper_wick >= max(body * 1.3, rng * 0.42) and float(r_cur["close"]) < float(r_prev["high"]):
-            reasons.append(f"💧 Smart Money Liquidity Sweep (Buy-side Stop Hunt): {d_lbl} रोजी हाय वर स्वीप करून खाली क्लोजिंग")
-            codes.add("SM_SWEEP_BEAR")
-            score += 24.0
-            break
+            if bias == "Bullish" and float(r_cur["low"]) <= prior_min_low * 1.003 and lw >= max(body * 1.1, rng * 0.38) and float(r_cur["close"]) > float(r_prev["low"]):
+                reasons.append(f"💧 Liquidity Sweep ({d_lbl})")
+                codes.add("SM_SWEEP_BULL")
+                sm_points += 35.0
+                break
+            if bias == "Bearish" and float(r_cur["high"]) >= prior_max_high * 0.997 and uw >= max(body * 1.1, rng * 0.38) and float(r_cur["close"]) < float(r_prev["high"]):
+                reasons.append(f"💧 Liquidity Sweep ({d_lbl})")
+                codes.add("SM_SWEEP_BEAR")
+                sm_points += 35.0
+                break
 
-    # Fair Value Gap (FVG / Institutional Imbalance)
-    for idx_f in range(2, len(prior_df)):
-        b0, b1, b2 = prior_df.iloc[idx_f - 2], prior_df.iloc[idx_f - 1], prior_df.iloc[idx_f]
-        d_lbl = b1["datetime"].strftime("%d-%b")
-        if bias == "Bullish" and float(b2["low"]) > float(b0["high"]) and float(b1["close"]) > float(b1["open"]):
-            reasons.append(f"⚡ Bullish Fair Value Gap (FVG / Order Block Imbalance): {d_lbl} रोजी संस्थात्मक तेजीचा गॅप")
-            codes.add("SM_FVG_BULL")
-            score += 20.0
-            break
-        if bias == "Bearish" and float(b2["high"]) < float(b0["low"]) and float(b1["close"]) < float(b1["open"]):
-            reasons.append(f"⚡ Bearish Fair Value Gap (FVG / Order Block Imbalance): {d_lbl} रोजी संस्थात्मक मंदीचा गॅप")
-            codes.add("SM_FVG_BEAR")
-            score += 20.0
-            break
+        for idx_f in range(2, len(prior_df)):
+            b0, b1, b2 = prior_df.iloc[idx_f - 2], prior_df.iloc[idx_f - 1], prior_df.iloc[idx_f]
+            d_lbl = b1["datetime"].strftime("%d-%b")
+            if bias == "Bullish" and float(b2["low"]) > float(b0["high"]) and float(b1["close"]) > float(b1["open"]):
+                reasons.append(f"⚡ Bullish FVG ({d_lbl})")
+                codes.add("SM_FVG_BULL")
+                sm_points += 30.0
+                break
+            if bias == "Bearish" and float(b2["high"]) < float(b0["low"]) and float(b1["close"]) < float(b1["open"]):
+                reasons.append(f"⚡ Bearish FVG ({d_lbl})")
+                codes.add("SM_FVG_BEAR")
+                sm_points += 30.0
+                break
 
-    # --- 2. CANDLESTICK PATTERNS IN PRIOR WINDOW ---
-    candle_hits = []
-    for idx_c in range(1, len(prior_df)):
-        c0 = prior_df.iloc[idx_c - 1]
-        c1 = prior_df.iloc[idx_c]
-        o0, h0, l0, cl0 = float(c0["open"]), float(c0["high"]), float(c0["low"]), float(c0["close"])
-        o1, h1, l1, cl1 = float(c1["open"]), float(c1["high"]), float(c1["low"]), float(c1["close"])
-        rng1 = h1 - l1
-        if rng1 <= 0:
-            continue
-        body1 = abs(cl1 - o1)
-        lw1 = min(o1, cl1) - l1
-        uw1 = h1 - max(o1, cl1)
-        d_lbl = c1["datetime"].strftime("%d-%b")
+        sm_fit = round(min(100.0, sm_points if sm_points > 0 else 20.0), 1)
 
+        # --- 4. CANDLESTICK PATTERN FIT % ---
+        cdl_points = 0.0
+        candle_hits = []
+        for idx_c in range(1, len(prior_df)):
+            c0 = prior_df.iloc[idx_c - 1]
+            c1 = prior_df.iloc[idx_c]
+            o0, h0, l0, cl0 = float(c0["open"]), float(c0["high"]), float(c0["low"]), float(c0["close"])
+            o1, h1, l1, cl1 = float(c1["open"]), float(c1["high"]), float(c1["low"]), float(c1["close"])
+            rng1 = h1 - l1
+            if rng1 <= 0:
+                continue
+            body1 = abs(cl1 - o1)
+            lw1 = min(o1, cl1) - l1
+            uw1 = h1 - max(o1, cl1)
+            d_lbl = c1["datetime"].strftime("%d-%b")
+
+            if bias == "Bullish":
+                if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0 * 1.003) and (cl1 >= o0 * 0.997):
+                    candle_hits.append(f"Bullish Engulfing ({d_lbl})")
+                    codes.add("CDL_BULL_ENGULF")
+                    cdl_points += 55.0
+                elif (lw1 >= max(body1 * 1.6, rng1 * 0.42)) and (uw1 <= rng1 * 0.28) and (cl1 >= l1 + rng1 * 0.50):
+                    candle_hits.append(f"Hammer ({d_lbl})")
+                    codes.add("CDL_HAMMER")
+                    cdl_points += 50.0
+                elif (cl1 > o1) and (body1 / rng1 >= 0.70):
+                    candle_hits.append(f"Bullish Marubozu ({d_lbl})")
+                    codes.add("CDL_BULL_MARU")
+                    cdl_points += 45.0
+                elif (cl0 < o0) and (cl1 > o1) and (o1 >= cl0) and (cl1 <= o0):
+                    candle_hits.append(f"Bullish Harami ({d_lbl})")
+                    codes.add("CDL_BULL_HARAMI")
+                    cdl_points += 40.0
+            else:
+                if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0 * 0.997) and (cl1 <= o0 * 1.003):
+                    candle_hits.append(f"Bearish Engulfing ({d_lbl})")
+                    codes.add("CDL_BEAR_ENGULF")
+                    cdl_points += 55.0
+                elif (uw1 >= max(body1 * 1.6, rng1 * 0.42)) and (lw1 <= rng1 * 0.28) and (cl1 <= h1 - rng1 * 0.50):
+                    candle_hits.append(f"Shooting Star ({d_lbl})")
+                    codes.add("CDL_SHOOTING_STAR")
+                    cdl_points += 50.0
+                elif (cl1 < o1) and (body1 / rng1 >= 0.70):
+                    candle_hits.append(f"Bearish Marubozu ({d_lbl})")
+                    codes.add("CDL_BEAR_MARU")
+                    cdl_points += 45.0
+                elif (cl0 > o0) and (cl1 < o1) and (o1 <= cl0) and (cl1 >= o0):
+                    candle_hits.append(f"Bearish Harami ({d_lbl})")
+                    codes.add("CDL_BEAR_HARAMI")
+                    cdl_points += 40.0
+
+        if candle_hits:
+            unique_cdl = list(dict.fromkeys(candle_hits))[:2]
+            reasons.append(f"🕯️ Candlestick: {', '.join(unique_cdl)}")
+        cdl_fit = round(min(100.0, cdl_points if cdl_points > 0 else 15.0), 1)
+
+        # --- 5. CHART PATTERN & STRUCTURE FIT % ---
+        cht_points = 0.0
+        w_high = float(prior_df["high"].max())
+        w_low = float(prior_df["low"].min())
+        w_range_pct = ((w_high - w_low) / w_low) * 100.0 if w_low > 0 else 99.0
+
+        if w_range_pct <= 7.5:
+            reasons.append(f"📐 Box Consolidation ({round(w_range_pct, 2)}% रेंज)")
+            codes.add("CHT_CONSOLIDATION")
+            cht_points += 45.0
+
+        half_idx = len(prior_df) // 2
+        first_half = prior_df.iloc[:half_idx]
+        second_half = prior_df.iloc[half_idx:]
+        if not first_half.empty and not second_half.empty:
+            fh_low, sh_low = float(first_half["low"].min()), float(second_half["low"].min())
+            fh_high, sh_high = float(first_half["high"].max()), float(second_half["high"].max())
+            if bias == "Bullish":
+                if sh_low > fh_low * 1.003:
+                    reasons.append(f"📐 Higher Lows / Ascending Base (₹{round(fh_low, 1)}→₹{round(sh_low, 1)})")
+                    codes.add("CHT_ASC_TRI")
+                    cht_points += 45.0
+                elif abs(sh_low - fh_low) / max(fh_low, 1.0) <= 0.01:
+                    reasons.append(f"📐 Double Bottom (₹{round(sh_low, 1)})")
+                    codes.add("CHT_DOUBLE_BOTTOM")
+                    cht_points += 45.0
+            else:
+                if sh_high < fh_high * 0.997:
+                    reasons.append(f"📐 Lower Highs / Descending Top (₹{round(fh_high, 1)}→₹{round(sh_high, 1)})")
+                    codes.add("CHT_DESC_TRI")
+                    cht_points += 45.0
+                elif abs(sh_high - fh_high) / max(fh_high, 1.0) <= 0.01:
+                    reasons.append(f"📐 Double Top (₹{round(sh_high, 1)})")
+                    codes.add("CHT_DOUBLE_TOP")
+                    cht_points += 45.0
+
+        last_prior = prior_df.iloc[-1]
+        ema20_val = float(last_prior["EMA_20"])
+        ema50_val = float(last_prior["EMA_50"])
         if bias == "Bullish":
-            if (cl0 < o0) and (cl1 > o1) and (o1 <= cl0 * 1.003) and (cl1 >= o0 * 0.997):
-                candle_hits.append(f"Bullish Engulfing ({d_lbl})")
-                codes.add("CDL_BULL_ENGULF")
-            elif (lw1 >= max(body1 * 1.8, rng1 * 0.45)) and (uw1 <= rng1 * 0.25) and (cl1 >= l1 + rng1 * 0.55):
-                candle_hits.append(f"Hammer / Pin Bar ({d_lbl})")
-                codes.add("CDL_HAMMER")
-            elif (cl1 > o1) and (body1 / rng1 >= 0.72):
-                candle_hits.append(f"Bullish Marubozu ({d_lbl})")
-                codes.add("CDL_BULL_MARU")
-            elif (cl0 < o0) and (cl1 > o1) and (o1 >= cl0) and (cl1 <= o0):
-                candle_hits.append(f"Bullish Harami / Inside Bar ({d_lbl})")
-                codes.add("CDL_BULL_HARAMI")
+            if (abs(float(last_prior["low"]) - ema20_val) / max(ema20_val, 1.0) <= 0.02 and float(last_prior["close"]) >= ema20_val * 0.995) or (
+                abs(float(last_prior["low"]) - ema50_val) / max(ema50_val, 1.0) <= 0.02 and float(last_prior["close"]) >= ema50_val * 0.995
+            ):
+                reasons.append("📈 20/50 EMA Support Bounce")
+                codes.add("CHT_EMA_SUP")
+                cht_points += 35.0
         else:
-            if (cl0 > o0) and (cl1 < o1) and (o1 >= cl0 * 0.997) and (cl1 <= o0 * 1.003):
-                candle_hits.append(f"Bearish Engulfing ({d_lbl})")
-                codes.add("CDL_BEAR_ENGULF")
-            elif (uw1 >= max(body1 * 1.8, rng1 * 0.45)) and (lw1 <= rng1 * 0.25) and (cl1 <= h1 - rng1 * 0.55):
-                candle_hits.append(f"Shooting Star ({d_lbl})")
-                codes.add("CDL_SHOOTING_STAR")
-            elif (cl1 < o1) and (body1 / rng1 >= 0.72):
-                candle_hits.append(f"Bearish Marubozu ({d_lbl})")
-                codes.add("CDL_BEAR_MARU")
-            elif (cl0 > o0) and (cl1 < o1) and (o1 <= cl0) and (cl1 >= o0):
-                candle_hits.append(f"Bearish Harami / Inside Bar ({d_lbl})")
-                codes.add("CDL_BEAR_HARAMI")
+            if (abs(float(last_prior["high"]) - ema20_val) / max(ema20_val, 1.0) <= 0.02 and float(last_prior["close"]) <= ema20_val * 1.005) or (
+                abs(float(last_prior["high"]) - ema50_val) / max(ema50_val, 1.0) <= 0.02 and float(last_prior["close"]) <= ema50_val * 1.005
+            ):
+                reasons.append("📉 20/50 EMA Resistance Rejection")
+                codes.add("CHT_EMA_RES")
+                cht_points += 35.0
 
-    if candle_hits:
-        unique_cdl = list(dict.fromkeys(candle_hits))[:2]
-        reasons.append(f"🕯️ Candlestick Pattern: {', '.join(unique_cdl)}")
-        score += 22.0
+        if not reasons:
+            if bias == "Bullish":
+                reasons.append(f"📊 {eff_lb}D रेंज हाय (₹{round(w_high, 2)}) ब्रेकआउट")
+                codes.add("CHT_RANGE_BO")
+            else:
+                reasons.append(f"📊 {eff_lb}D रेंज लो (₹{round(w_low, 2)}) ब्रेकडाऊन")
+                codes.add("CHT_RANGE_BD")
+            cht_points += 30.0
 
-    # --- 3. CHART PATTERNS IN PRIOR WINDOW (Consolidation Box, Double Bottom/Top, Higher Lows / Lower Highs, EMA Support/Resistance) ---
-    w_high = float(prior_df["high"].max())
-    w_low = float(prior_df["low"].min())
-    w_range_pct = ((w_high - w_low) / w_low) * 100.0 if w_low > 0 else 99.0
+        cht_fit = round(min(100.0, cht_points if cht_points > 0 else 20.0), 1)
 
-    if w_range_pct <= 6.5:
-        reasons.append(f"📐 Chart Pattern (Tight Box Consolidation): गेल्या {lookback_days} दिवसांत फक्त {round(w_range_pct, 2)}% रेंजमध्ये कॉम्प्रेशन")
-        codes.add("CHT_CONSOLIDATION")
-        score += 20.0
+    overall_fit = round(
+        (mom_fit * 0.25) + (sm_fit * 0.25) + (cdl_fit * 0.15) + (cht_fit * 0.20) + (vol_fit * 0.15),
+        1,
+    )
 
-    # Higher Lows (Ascending Triangle / Bullish Structure) or Lower Highs (Descending Triangle / Bearish Structure)
-    half_idx = len(prior_df) // 2
-    first_half = prior_df.iloc[:half_idx]
-    second_half = prior_df.iloc[half_idx:]
-    if not first_half.empty and not second_half.empty:
-        fh_low, sh_low = float(first_half["low"].min()), float(second_half["low"].min())
-        fh_high, sh_high = float(first_half["high"].max()), float(second_half["high"].max())
+    param_summary = (
+        f"Move(2-10%): {mom_fit}% | SMC: {sm_fit}% | Candle: {cdl_fit}% | Chart: {cht_fit}% | Vol: {vol_fit}%"
+    )
 
-        if bias == "Bullish":
-            if sh_low > fh_low * 1.005 and abs(sh_high - fh_high) / max(fh_high, 1.0) <= 0.02:
-                reasons.append(f"📐 Chart Pattern (Ascending Triangle / Higher Lows): ₹{round(fh_low, 1)} → ₹{round(sh_low, 1)} वर बेस शिफ्ट")
-                codes.add("CHT_ASC_TRI")
-                score += 22.0
-            elif abs(sh_low - fh_low) / max(fh_low, 1.0) <= 0.008 and sh_low > 0:
-                reasons.append(f"📐 Chart Pattern (Double Bottom / W-Base): ₹{round(sh_low, 1)} जवळ दुहेरी सपोर्ट")
-                codes.add("CHT_DOUBLE_BOTTOM")
-                score += 22.0
-        else:
-            if sh_high < fh_high * 0.995 and abs(sh_low - fh_low) / max(fh_low, 1.0) <= 0.02:
-                reasons.append(f"📐 Chart Pattern (Descending Triangle / Lower Highs): ₹{round(fh_high, 1)} → ₹{round(sh_high, 1)} वर सेलिंग प्रेशर")
-                codes.add("CHT_DESC_TRI")
-                score += 22.0
-            elif abs(sh_high - fh_high) / max(fh_high, 1.0) <= 0.008 and sh_high > 0:
-                reasons.append(f"📐 Chart Pattern (Double Top / M-Top): ₹{round(sh_high, 1)} जवळ दुहेरी रेझिस्टन्स")
-                codes.add("CHT_DOUBLE_TOP")
-                score += 22.0
-
-    # EMA Pullback Bounce / Rejection in prior 3 days
-    last_prior = prior_df.iloc[-1]
-    ema20_val = float(last_prior["EMA_20"])
-    ema50_val = float(last_prior["EMA_50"])
-    if bias == "Bullish":
-        if (abs(float(last_prior["low"]) - ema20_val) / max(ema20_val, 1.0) <= 0.015 and float(last_prior["close"]) >= ema20_val) or (
-            abs(float(last_prior["low"]) - ema50_val) / max(ema50_val, 1.0) <= 0.015 and float(last_prior["close"]) >= ema50_val
-        ):
-            reasons.append("📈 Chart Support: 20/50 EMA वर अचूक Pullback सपोर्ट घेऊन रिव्हर्सल")
-            codes.add("CHT_EMA_SUP")
-            score += 18.0
-    else:
-        if (abs(float(last_prior["high"]) - ema20_val) / max(ema20_val, 1.0) <= 0.015 and float(last_prior["close"]) <= ema20_val) or (
-            abs(float(last_prior["high"]) - ema50_val) / max(ema50_val, 1.0) <= 0.015 and float(last_prior["close"]) <= ema50_val
-        ):
-            reasons.append("📉 Chart Resistance: 20/50 EMA जवळ अचूक Rejection")
-            codes.add("CHT_EMA_RES")
-            score += 18.0
-
-    if not reasons:
-        if bias == "Bullish":
-            reasons.append(f"📊 मागील {lookback_days} दिवसांच्या रेंज हाय (₹{round(w_high, 2)}) वर आज व्हॉल्यूमसह ब्रेकआउट")
-            codes.add("CHT_RANGE_BO")
-        else:
-            reasons.append(f"📊 मागील {lookback_days} दिवसांच्या रेंज लो (₹{round(w_low, 2)}) खाली आज व्हॉल्यूमसह ब्रेकडाऊन")
-            codes.add("CHT_RANGE_BD")
-        score += 12.0
-
-    return reasons, codes, round(score, 1)
+    return {
+        "Momentum_Fit_%": mom_fit,
+        "Smart_Money_Fit_%": sm_fit,
+        "Candlestick_Fit_%": cdl_fit,
+        "Chart_Pattern_Fit_%": cht_fit,
+        "Volume_Fit_%": vol_fit,
+        "Overall_Fit_%": overall_fit,
+        "reasons": reasons,
+        "codes": codes,
+        "param_summary": param_summary,
+    }
 
 
-def _evaluate_today_forming_setups(df_d, lookback_days=14):
+def _evaluate_today_forming_setups(df_d, lookback_days=14, min_pct=2.0, max_pct=10.0):
     """
     Evaluates a stock's CURRENT daily chart (including today's latest candle) to see if the same
-    Smart Money, Candlestick, and Chart Pattern footprints are forming RIGHT NOW for Tomorrow's move.
+    Smart Money, Candlestick, and Chart Pattern footprints are forming RIGHT NOW for Tomorrow's move,
+    and returns per-parameter fit % breakdown.
     """
-    if df_d is None or df_d.empty or len(df_d) < lookback_days + 5:
+    if df_d is None or df_d.empty or len(df_d) < 7:
         return None
 
-    # Shift window to include today's candle as the end of the `lookback_days` window
     df_shifted = df_d.copy().reset_index(drop=True)
-    # Append a dummy future row so `_detect_prior_window_drivers` treats `iloc[-1]` (today) as part of prior_df
     dummy_row = df_shifted.iloc[[-1]].copy()
     df_eval = pd.concat([df_shifted, dummy_row], ignore_index=True)
 
-    bull_reasons, bull_codes, bull_score = _detect_prior_window_drivers(df_eval, lookback_days=lookback_days, bias="Bullish")
-    bear_reasons, bear_codes, bear_score = _detect_prior_window_drivers(df_eval, lookback_days=lookback_days, bias="Bearish")
+    bull_fit = _compute_parameter_fit_breakdown(df_eval, lookback_days=lookback_days, bias="Bullish", min_pct=min_pct, max_pct=max_pct)
+    bear_fit = _compute_parameter_fit_breakdown(df_eval, lookback_days=lookback_days, bias="Bearish", min_pct=min_pct, max_pct=max_pct)
 
-    # Filter out generic fallback-only matches so only genuine setups are shortlisted for tomorrow
-    real_bull_codes = {c for c in bull_codes if not c.startswith("CHT_RANGE_")}
-    real_bear_codes = {c for c in bear_codes if not c.startswith("CHT_RANGE_")}
+    real_bull_codes = {c for c in bull_fit["codes"] if not c.startswith("CHT_RANGE_")}
+    real_bear_codes = {c for c in bear_fit["codes"] if not c.startswith("CHT_RANGE_")}
 
     if not real_bull_codes and not real_bear_codes:
         return None
@@ -2483,78 +2632,27 @@ def _evaluate_today_forming_setups(df_d, lookback_days=14):
     cl_pr = float(c_prev["close"])
     day_chg = round(((cl_td - cl_pr) / cl_pr) * 100.0, 2) if cl_pr > 0 else 0.0
 
-    if len(real_bull_codes) >= len(real_bear_codes) and bull_score >= bear_score and real_bull_codes:
+    if len(real_bull_codes) >= len(real_bear_codes) and bull_fit["Overall_Fit_%"] >= bear_fit["Overall_Fit_%"] and real_bull_codes:
         return {
             "Expected_Move": "🟢 Tomorrow Bullish Watch",
-            "Setup_Score": bull_score,
+            "Setup_Score": bull_fit["Overall_Fit_%"],
             "LTP": round(cl_td, 2),
             "Today_Chg_%": day_chg,
             "Codes": real_bull_codes,
-            "Reasons": " | ".join(bull_reasons[:3]),
+            "Reasons": " | ".join(bull_fit["reasons"][:3]),
+            "fit": bull_fit,
         }
     elif real_bear_codes:
         return {
             "Expected_Move": "🔴 Tomorrow Bearish Watch",
-            "Setup_Score": bear_score,
+            "Setup_Score": bear_fit["Overall_Fit_%"],
             "LTP": round(cl_td, 2),
             "Today_Chg_%": day_chg,
             "Codes": real_bear_codes,
-            "Reasons": " | ".join(bear_reasons[:3]),
+            "Reasons": " | ".join(bear_fit["reasons"][:3]),
+            "fit": bear_fit,
         }
     return None
-
-
-def _prefilter_day_gainers_losers_via_quotes(fyers, scan_list, min_move_pct):
-    """
-    Fetches bulk quotes in batches of 50 symbols to instantly filter Day Gainers & Day Losers
-    with |chp| >= min_move_pct, avoiding 723 slow historical API calls!
-    Returns (filtered_items_list, quote_map, success_bool).
-    """
-    quote_map = {}
-    batch_size = 50
-    all_symbols = [it[0] for it in scan_list]
-
-    for i in range(0, len(all_symbols), batch_size):
-        batch = all_symbols[i:i + batch_size]
-        sym_str = ",".join(batch)
-        for attempt in range(2):
-            try:
-                res = fyers.quotes(data={"symbols": sym_str})
-                if res.get("s") == "ok" and "d" in res:
-                    for row in res["d"]:
-                        v = row.get("v", {})
-                        n = row.get("n") or v.get("symbol")
-                        if n:
-                            quote_map[n] = {
-                                "lp": float(v.get("lp") or 0.0),
-                                "chp": float(v.get("chp") or 0.0),
-                                "open_price": float(v.get("open_price") or 0.0),
-                                "high_price": float(v.get("high_price") or 0.0),
-                                "low_price": float(v.get("low_price") or 0.0),
-                                "prev_close_price": float(v.get("prev_close_price") or 0.0),
-                                "volume": float(v.get("volume") or 0.0),
-                            }
-                    break
-            except Exception:
-                time.sleep(0.25)
-
-    if not quote_map:
-        return scan_list, {}, False
-
-    filtered = []
-    for it in scan_list:
-        fyers_sym = it[0]
-        q = quote_map.get(fyers_sym)
-        if not q:
-            continue
-        day_chp = q["chp"]
-        op = q["open_price"]
-        lp = q["lp"]
-        body_chp = ((lp - op) / op) * 100.0 if op > 0 and lp > 0 else 0.0
-        if abs(day_chp) >= min_move_pct or abs(body_chp) >= min_move_pct:
-            filtered.append(it)
-
-    return filtered, quote_map, True
 
 
 def _backtest_single_stock_worker(item, params):
@@ -2562,8 +2660,8 @@ def _backtest_single_stock_worker(item, params):
     fyers = fyersModel.FyersModel(client_id=params["cid"], is_async=False, token=params["token"], log_path="")
     lookback_days = params["lookback_days"]
     target_date_str = params.get("target_date_str", "")
-    strict_close_pos = params.get("strict_close_pos", False)
-    quote_info = params.get("quote_map", {}).get(fyers_symbol)
+    min_mv = float(params.get("min_move_pct", 2.0))
+    max_mv = float(params.get("max_move_pct", 10.0))
 
     out = {
         "short_name": short_name,
@@ -2585,14 +2683,13 @@ def _backtest_single_stock_worker(item, params):
             except Exception:
                 end_dt_param = None
 
-        df_d = get_candles(fyers, fyers_symbol, "D", 75, end_dt=end_dt_param)
+        df_d = get_candles(fyers, fyers_symbol, "D", 65, end_dt=end_dt_param)
         if df_d.empty:
             return out
 
         df_d = df_d.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
         out["fetched"] = True
 
-        # Slice strictly up to target_date_str if provided
         if target_date_str:
             df_d_filtered = df_d[df_d["datetime"].dt.strftime("%Y-%m-%d") <= target_date_str].reset_index(drop=True)
             if df_d_filtered.empty:
@@ -2613,22 +2710,6 @@ def _backtest_single_stock_worker(item, params):
         today_close = float(c_today["close"])
         today_vol = float(c_today["volume"])
 
-        # Fallback/sync with live quote if target_date is today and daily candle is slightly behind
-        if quote_info and not out["date_matched"] and target_date_str == datetime.now(IST).strftime("%Y-%m-%d"):
-            if quote_info.get("prev_close_price", 0) > 0:
-                prev_close = quote_info["prev_close_price"]
-            if quote_info.get("open_price", 0) > 0:
-                today_open = quote_info["open_price"]
-            if quote_info.get("high_price", 0) > 0:
-                today_high = quote_info["high_price"]
-            if quote_info.get("low_price", 0) > 0:
-                today_low = quote_info["low_price"]
-            if quote_info.get("lp", 0) > 0:
-                today_close = quote_info["lp"]
-            if quote_info.get("volume", 0) > 0:
-                today_vol = quote_info["volume"]
-            out["date_matched"] = True
-
         if prev_close <= 0:
             return out
 
@@ -2638,50 +2719,37 @@ def _backtest_single_stock_worker(item, params):
         day_chg_pct = ((today_close - prev_close) / prev_close) * 100.0
         intraday_body_pct = ((today_close - today_open) / today_open) * 100.0 if today_open > 0 else 0.0
         intraday_range_pct = ((today_high - today_low) / today_low) * 100.0 if today_low > 0 else 0.0
-        day_range = today_high - today_low
-        close_pos = ((today_close - today_low) / day_range) if day_range > 0 else 0.5
 
         tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
-        date_lbl = target_date_str if target_date_str else c_today["datetime"].strftime("%d-%b-%Y")
+        date_lbl = c_today["datetime"].strftime("%d-%b-%Y")
 
-        min_mv = float(params["min_move_pct"])
+        # Check 2% to 10% move band (Day Chg % or Intraday Body %)
+        abs_day = abs(day_chg_pct)
+        abs_body = abs(intraday_body_pct)
+        in_bull_band = (min_mv <= day_chg_pct <= max_mv) or (min_mv <= intraday_body_pct <= max_mv)
+        in_bear_band = (-max_mv <= day_chg_pct <= -min_mv) or (-max_mv <= intraday_body_pct <= -min_mv)
 
-        # Only analyze Day Gainers & Day Losers exceeding min_move_pct (e.g. >= 2%)
-        if strict_close_pos:
-            is_bull_mover = (day_chg_pct >= min_mv and close_pos >= 0.55) or (intraday_body_pct >= min_mv and close_pos >= 0.60)
-            is_bear_mover = (day_chg_pct <= -min_mv and close_pos <= 0.45) or (intraday_body_pct <= -min_mv and close_pos <= 0.40)
-        else:
-            is_bull_mover = (day_chg_pct >= min_mv) or (intraday_body_pct >= min_mv)
-            is_bear_mover = (day_chg_pct <= -min_mv) or (intraday_body_pct <= -min_mv)
-
-        if is_bull_mover and is_bear_mover:
-            if day_chg_pct >= 0:
-                is_bear_mover = False
+        if in_bull_band and in_bear_band:
+            if intraday_body_pct >= 0:
+                in_bear_band = False
             else:
-                is_bull_mover = False
+                in_bull_band = False
 
-        if is_bull_mover or is_bear_mover:
-            m_bias = "Bullish" if is_bull_mover else "Bearish"
-            reasons_5d, codes_5d, sc_5d = _detect_prior_window_drivers(df_d, lookback_days=5, bias=m_bias)
-            reasons_14d, codes_14d, sc_14d = _detect_prior_window_drivers(df_d, lookback_days=14, bias=m_bias)
+        if in_bull_band or in_bear_band:
+            m_bias = "Bullish" if in_bull_band else "Bearish"
+            fit_5d = _compute_parameter_fit_breakdown(df_d, lookback_days=5, bias=m_bias, min_pct=min_mv, max_pct=max_mv)
+            fit_14d = _compute_parameter_fit_breakdown(df_d, lookback_days=14, bias=m_bias, min_pct=min_mv, max_pct=max_mv)
+            active_fit = fit_5d if lookback_days == 5 else fit_14d
 
-            if not reasons_5d:
-                reasons_5d = [f"📊 {date_lbl} रोजी {round(day_chg_pct, 2):+}% मोमेंट (Vol {vol_mult}x)"]
-            if not reasons_14d:
-                reasons_14d = reasons_5d
-
-            active_reasons = reasons_5d if lookback_days == 5 else reasons_14d
-            active_codes = codes_5d | codes_14d
+            active_codes = fit_5d["codes"] | fit_14d["codes"]
             mover_strength = round(
-                max(abs(day_chg_pct), abs(intraday_body_pct)) * 14.0
-                + vol_mult * 15.0
-                + max(sc_5d, sc_14d) * 0.4,
+                max(abs_day, abs_body) * 10.0 + active_fit["Overall_Fit_%"] * 0.8 + vol_mult * 8.0,
                 1,
             )
 
             out["intraday_mover"] = {
                 "Mover_Score": mover_strength,
-                "Direction": "🟢 Day Gainer (Bullish)" if m_bias == "Bullish" else "🔴 Day Loser (Bearish)",
+                "Direction": "🟢 Top Gainer" if m_bias == "Bullish" else "🔴 Top Loser",
                 "Bias": m_bias,
                 "Date": date_lbl,
                 "Stock": short_name,
@@ -2693,29 +2761,40 @@ def _backtest_single_stock_worker(item, params):
                 "Intraday_Body_%": round(intraday_body_pct, 2),
                 "Range_%": round(intraday_range_pct, 2),
                 "Vol_x": vol_mult,
-                "5D_Triggers": " | ".join(reasons_5d),
-                "14D_Triggers": " | ".join(reasons_14d),
-                "Primary_Reasons": " | ".join(active_reasons),
+                "Overall_Fit_%": f"{active_fit['Overall_Fit_%']}%",
+                "Momentum(2-10%)_%": f"{active_fit['Momentum_Fit_%']}%",
+                "Smart_Money_%": f"{active_fit['Smart_Money_Fit_%']}%",
+                "Candlestick_%": f"{active_fit['Candlestick_Fit_%']}%",
+                "Chart_Pattern_%": f"{active_fit['Chart_Pattern_Fit_%']}%",
+                "Volume_Surge_%": f"{active_fit['Volume_Fit_%']}%",
+                "5D_Triggers": " | ".join(fit_5d["reasons"]),
+                "14D_Triggers": " | ".join(fit_14d["reasons"]),
+                "Primary_Reasons": " | ".join(active_fit["reasons"]),
                 "Signature_Codes": list(active_codes),
                 "Chart": tv_url,
             }
 
-            # Also check if this filtered mover forms continuation/reversal setup for tomorrow
-            tmrw_eval = _evaluate_today_forming_setups(df_d, lookback_days=lookback_days)
-            if tmrw_eval:
-                out["tomorrow_candidate"] = {
-                    "Setup_Score": tmrw_eval["Setup_Score"],
-                    "Expected_Move": tmrw_eval["Expected_Move"],
-                    "Stock": short_name,
-                    "Group": src_tag,
-                    "Sector": sector,
-                    "LTP": tmrw_eval["LTP"],
-                    "Today_Chg_%": tmrw_eval["Today_Chg_%"],
-                    "Vol_x": vol_mult,
-                    "Active_Patterns_&_SMC": tmrw_eval["Reasons"],
-                    "Signature_Codes": list(tmrw_eval["Codes"]),
-                    "Chart": tv_url,
-                }
+        # Evaluate Tomorrow Watchlist candidate on these analyzed stocks
+        tmrw_eval = _evaluate_today_forming_setups(df_d, lookback_days=lookback_days, min_pct=min_mv, max_pct=max_mv)
+        if tmrw_eval:
+            t_fit = tmrw_eval["fit"]
+            out["tomorrow_candidate"] = {
+                "Setup_Score": tmrw_eval["Setup_Score"],
+                "Expected_Move": tmrw_eval["Expected_Move"],
+                "Stock": short_name,
+                "Group": src_tag,
+                "Sector": sector,
+                "LTP": tmrw_eval["LTP"],
+                "Today_Chg_%": tmrw_eval["Today_Chg_%"],
+                "Vol_x": vol_mult,
+                "Smart_Money_%": f"{t_fit['Smart_Money_Fit_%']}%",
+                "Candlestick_%": f"{t_fit['Candlestick_Fit_%']}%",
+                "Chart_Pattern_%": f"{t_fit['Chart_Pattern_Fit_%']}%",
+                "Volume_Surge_%": f"{t_fit['Volume_Fit_%']}%",
+                "Active_Patterns_&_SMC": tmrw_eval["Reasons"],
+                "Signature_Codes": list(tmrw_eval["Codes"]),
+                "Chart": tv_url,
+            }
 
     except Exception as e:
         out["error"] = f"{short_name}: {e}"
@@ -3682,11 +3761,11 @@ elif selected_tab == TAB_OPTIONS[4]:
 elif selected_tab == TAB_OPTIONS[1]:
     @st.fragment
     def render_backtesting_tab():
-        st.subheader("🔬 टॅब २: Intraday मोमेंट बॅकटेस्टिंग (मागील ५ दिवस / २ आठवडे कारणे व उद्यासाठी स्टॉक्स)")
+        st.subheader("🔬 टॅब २: Top Gainers & Top Losers (2% ते 10%) बॅकटेस्टिंग व Parameter-wise Fit (%)")
         st.markdown(
-            "आज (उदा. **16 डिसेंबर 2026**) इंट्राडे मध्ये मोठी **Bullish किंवा Bearish** मोमेंट केलेल्या टॉप ३ ते ४ स्टॉक्समध्ये "
-            "**गेल्या ५ दिवसांत किंवा गेल्या २ आठवड्यांमध्ये (14 दिवस)** असे काय घडले (Smart Money Accumulation/Distribution, Liquidity Sweep, FVG, "
-            "Candlestick Pattern किंवा Chart Pattern) ज्यामुळे आज मोमेंट झाली याचे सविस्तर विश्लेषण करते — आणि **आजच्या दिवसात हीच कारणे तयार होत असलेले उद्यासाठी (Next-Day) Watchlist स्टॉक्स** शोधून देते."
+            "संपूर्ण ७२३ स्टॉक्सचा जड डेटा न मागवता प्रथम **Fyers Live Quotes** मधून फक्त **2% ते 10% मोमेंट केलेले Top Gainers व Top Losers (कमाल ६ स्टॉक्स)** "
+            "निवडले जातात (जेणेकरून API Limit येत नाही) — आणि प्रत्येक स्टॉक कोणत्या पॅरामीटरवर (Momentum, Smart Money, Candlestick, Chart Pattern, Volume) "
+            "**किती टक्के (%)** बसतो हे सविस्तर टेबलमध्ये दाखवले जाते."
         )
 
         bt_c1, bt_c2, bt_c3, bt_c4 = st.columns(4)
@@ -3699,31 +3778,37 @@ elif selected_tab == TAB_OPTIONS[1]:
             )
             bt_lookback_days = 14 if "14" in bt_lookback_label else 5
         with bt_c2:
-            bt_min_move = st.slider("आजची किमान Intraday मोमेंट (%)", 1.0, 5.0, 2.0, 0.2, key="bt_min_mv")
+            bt_move_range = st.slider(
+                "मोमेंट मर्यादा (% Min ते Max)",
+                min_value=1.0,
+                max_value=15.0,
+                value=(2.0, 10.0),
+                step=0.5,
+                key="bt_mv_rng",
+            )
+            bt_min_move, bt_max_move = float(bt_move_range[0]), float(bt_move_range[1])
         with bt_c3:
-            bt_top_n = st.selectbox("टॉप किती Intraday स्टॉक्सचे बॅकटेस्टिंग दाखवायचे?", [3, 4, 5, 6], index=1, key="bt_topn")
+            bt_top_n = st.selectbox(
+                "कमाल किती टॉप स्टॉक्स तपासायचे? (API Limit Safe <= 6)",
+                [2, 4, 6],
+                index=2,
+                key="bt_topn",
+            )
         with bt_c4:
             bt_focus_stock = st.text_input("विशिष्ट स्टॉक तपासा (ऐच्छिक, उदा. MPHASIS)", value="", key="bt_focus_sym").strip().upper()
 
-        bt_d1, bt_d2, bt_d3 = st.columns([1, 1.5, 1])
+        bt_d1, bt_d2 = st.columns([1, 2])
         with bt_d1:
             bt_date_in = st.date_input("तपासणीची तारीख (Date)", value=datetime.now(IST).date(), key="bt_dt_in")
         with bt_d2:
             bt_bias_choice = st.selectbox(
                 "बॅकटेस्टिंग दिशा (Direction)",
-                ["दोन्ही (Top Bullish & Top Bearish)", "फक्त Bullish मोमेंट स्टॉक्स", "फक्त Bearish मोमेंट स्टॉक्स"],
+                ["दोन्ही (Top Gainers & Top Losers)", "फक्त Bullish मोमेंट स्टॉक्स (Top Gainers)", "फक्त Bearish मोमेंट स्टॉक्स (Top Losers)"],
                 index=0,
                 key="bt_dir_sel",
             )
-        with bt_d3:
-            bt_strict_close = st.checkbox(
-                "🎯 फक्त Strong Close (Day High/Low जवळ बंद) अट लावा",
-                value=False,
-                key="bt_strict_cp",
-                help="हे बंद ठेवल्यास Gap-Up/Gap-Down किंवा Intraday मध्ये किमान % पेक्षा जास्त हालचाल झालेले सर्व स्टॉक्स दिसतील.",
-            )
 
-        if st.button("🔬 फक्त Day Gainers & Losers (> किमान %) चे बॅकटेस्टिंग सुरू करा", type="primary", use_container_width=True):
+        if st.button("🔬 Top Gainers & Losers (2%–10%, Max 6) बॅकटेस्टिंग व Parameter % काढा", type="primary", use_container_width=True):
             current_store = load_store()
             active_token = current_store.get("access_token", "").strip()
             active_cid = current_store.get("client_id", "").strip()
@@ -3731,42 +3816,40 @@ elif selected_tab == TAB_OPTIONS[1]:
             if not active_token or not active_cid:
                 st.warning("⚠️ बॅकटेस्टिंग डेटा मिळवण्यासाठी कृपया वर जाऊन Fyers Access Token जनरेट करा.")
             else:
-                fyers_bt_main = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
-                target_dt_str = bt_date_in.strftime("%Y-%m-%d")
-                today_ist_str = datetime.now(IST).strftime("%Y-%m-%d")
-
-                full_universe = list(merged_unique_list)
-                clean_focus = bt_focus_stock.replace("NSE:", "").replace("-EQ", "") if bt_focus_stock else ""
-                if clean_focus and not any(it[1] == clean_focus for it in full_universe):
-                    full_universe.insert(0, (f"NSE:{clean_focus}-EQ", clean_focus, "Selected Stock", "Custom"))
-
-                prog_bt = st.progress(0)
+                fyers_bt = fyersModel.FyersModel(client_id=active_cid, is_async=False, token=active_token, log_path="")
                 stat_bt = st.empty()
+                stat_bt.caption(f"⚡ पायरी १: ७२३ स्टॉक्समधून {bt_min_move}% ते {bt_max_move}% मोमेंट करणारे Top Gainers & Losers शोधत आहे...")
 
-                # Step 1: Fast pre-filter to pick ONLY Day Gainers & Day Losers (> bt_min_move %)
-                quote_map = {}
-                used_quote_prefilter = False
-                if target_dt_str == today_ist_str:
-                    stat_bt.caption(f"⚡ पायरी १: सर्व {len(full_universe)} स्टॉक्समधून फक्त > {bt_min_move}% Day Gainers आणि Day Losers गाळत आहे...")
-                    scan_list, quote_map, used_quote_prefilter = _prefilter_day_gainers_losers_via_quotes(
-                        fyers_bt_main, full_universe, bt_min_move
-                    )
-                    # Always keep focus stock in scan_list if entered
-                    if clean_focus:
-                        focus_item = next((it for it in full_universe if it[1] == clean_focus), None)
-                        if focus_item and focus_item not in scan_list:
-                            scan_list.insert(0, focus_item)
-                else:
-                    scan_list = full_universe
+                # Step 1: Fast bulk quotes pre-filter -> picks at most `bt_top_n` (<= 6) stocks
+                shortlisted_items, total_gainers_band, total_losers_band = _fetch_bulk_quotes_movers(
+                    fyers=fyers_bt,
+                    stock_universe=merged_unique_list,
+                    min_pct=bt_min_move,
+                    max_pct=bt_max_move,
+                    bias_choice=bt_bias_choice,
+                    max_stocks=min(int(bt_top_n), 6),
+                )
+
+                # Fallback if quotes API returned empty (e.g., after market hours/holiday or historical date)
+                if not shortlisted_items:
+                    stat_bt.caption("⚠️ Live Quotes मधून रेंज न मिळाल्याने F&O प्रमुख स्टॉक्समधून कमाल ६ स्टॉक्स तपासत आहे...")
+                    shortlisted_items = list(merged_unique_list)[:min(int(bt_top_n), 6)]
+
+                # Add optional focus stock if entered (kept within safe limit)
+                if bt_focus_stock:
+                    clean_focus = bt_focus_stock.replace("NSE:", "").replace("-EQ", "")
+                    if not any(it[1] == clean_focus for it in shortlisted_items):
+                        matched_u = [it for it in merged_unique_list if it[1] == clean_focus]
+                        focus_tuple = matched_u[0] if matched_u else (f"NSE:{clean_focus}-EQ", clean_focus, "Selected Stock", "Custom")
+                        shortlisted_items = [focus_tuple] + shortlisted_items[:5]
 
                 bt_params = {
                     "cid": active_cid,
                     "token": active_token,
                     "lookback_days": bt_lookback_days,
                     "min_move_pct": bt_min_move,
-                    "target_date_str": target_dt_str,
-                    "strict_close_pos": bt_strict_close,
-                    "quote_map": quote_map,
+                    "max_move_pct": bt_max_move,
+                    "target_date_str": bt_date_in.strftime("%Y-%m-%d"),
                 }
 
                 movers_all = []
@@ -3776,50 +3859,43 @@ elif selected_tab == TAB_OPTIONS[1]:
                 date_matched_cnt = 0
                 sample_errors = []
 
-                total_bt = len(scan_list)
-                if total_bt == 0:
-                    prog_bt.empty()
-                    stat_bt.empty()
-                else:
-                    stat_bt.caption(
-                        f"🔬 पायरी २: फक्त निवडलेल्या **{total_bt}** Day Gainers/Losers स्टॉक्सचे मागील {bt_lookback_days} दिवसांचे सखोल विश्लेषण सुरू आहे..."
-                    )
-                    with ThreadPoolExecutor(max_workers=6) as ex_bt:
-                        futs = {ex_bt.submit(_backtest_single_stock_worker, it, bt_params): it for it in scan_list}
-                        done_bt = 0
-                        for fut in as_completed(futs):
-                            done_bt += 1
-                            if done_bt % 5 == 0 or done_bt == total_bt:
-                                prog_bt.progress(done_bt / total_bt)
-                                stat_bt.caption(
-                                    f"🔬 निवडक Day Gainers/Losers विश्लेषण: {done_bt}/{total_bt} स्टॉक्स पूर्ण..."
-                                )
+                total_bt = len(shortlisted_items)
+                prog_bt = st.progress(0)
 
-                            res_b = fut.result()
-                            if res_b.get("fetched"):
-                                fetched_cnt += 1
-                            if res_b.get("date_matched"):
-                                date_matched_cnt += 1
-                            if res_b.get("error") and len(sample_errors) < 5:
-                                sample_errors.append(res_b["error"])
+                # Only analyze <= 6 shortlisted stocks sequentially/low-concurrency -> Zero API rate limit issues
+                with ThreadPoolExecutor(max_workers=3) as ex_bt:
+                    futs = {ex_bt.submit(_backtest_single_stock_worker, it, bt_params): it for it in shortlisted_items}
+                    done_bt = 0
+                    for fut in as_completed(futs):
+                        done_bt += 1
+                        prog_bt.progress(done_bt / max(total_bt, 1))
+                        stat_bt.caption(f"🔬 पायरी २: निवडलेल्या {total_bt} टॉप स्टॉक्सचे सविस्तर ॲनालिसिस सुरू आहे ({done_bt}/{total_bt})...")
 
-                            if clean_focus and res_b["short_name"] == clean_focus:
-                                focus_result = res_b
+                        res_b = fut.result()
+                        if res_b.get("fetched"):
+                            fetched_cnt += 1
+                        if res_b.get("date_matched"):
+                            date_matched_cnt += 1
+                        if res_b.get("error") and len(sample_errors) < 5:
+                            sample_errors.append(res_b["error"])
 
-                            if res_b.get("intraday_mover"):
-                                mv = res_b["intraday_mover"]
-                                if bt_bias_choice.startswith("फक्त Bullish") and mv["Bias"] != "Bullish":
-                                    pass
-                                elif bt_bias_choice.startswith("फक्त Bearish") and mv["Bias"] != "Bearish":
-                                    pass
-                                else:
-                                    movers_all.append(mv)
+                        if bt_focus_stock and res_b["short_name"] == bt_focus_stock.replace("NSE:", "").replace("-EQ", ""):
+                            focus_result = res_b
 
-                            if res_b.get("tomorrow_candidate"):
-                                tomorrow_all.append(res_b["tomorrow_candidate"])
+                        if res_b.get("intraday_mover"):
+                            mv = res_b["intraday_mover"]
+                            if bt_bias_choice.startswith("फक्त Bullish") and mv["Bias"] != "Bullish":
+                                pass
+                            elif bt_bias_choice.startswith("फक्त Bearish") and mv["Bias"] != "Bearish":
+                                pass
+                            else:
+                                movers_all.append(mv)
 
-                    prog_bt.empty()
-                    stat_bt.empty()
+                        if res_b.get("tomorrow_candidate"):
+                            tomorrow_all.append(res_b["tomorrow_candidate"])
+
+                prog_bt.empty()
+                stat_bt.empty()
 
                 movers_all.sort(key=lambda x: x["Mover_Score"], reverse=True)
                 tomorrow_all.sort(key=lambda x: x["Setup_Score"], reverse=True)
@@ -3827,17 +3903,18 @@ elif selected_tab == TAB_OPTIONS[1]:
                 st.session_state["backtest_results"] = {
                     "date_str": bt_date_in.strftime("%d-%b-%Y"),
                     "lookback_days": bt_lookback_days,
-                    "top_n": bt_top_n,
-                    "focus_stock": clean_focus,
+                    "top_n": min(int(bt_top_n), 6),
+                    "min_mv": bt_min_move,
+                    "max_mv": bt_max_move,
+                    "total_gainers_band": total_gainers_band,
+                    "total_losers_band": total_losers_band,
+                    "focus_stock": bt_focus_stock.replace("NSE:", "").replace("-EQ", ""),
                     "focus_result": focus_result,
-                    "movers": movers_all,
-                    "tomorrow": tomorrow_all,
+                    "movers": movers_all[:6],
+                    "tomorrow": tomorrow_all[:6],
                     "fetched_cnt": fetched_cnt,
                     "date_matched_cnt": date_matched_cnt,
-                    "total_universe": len(full_universe),
-                    "filtered_bt_cnt": total_bt,
-                    "used_quote_prefilter": used_quote_prefilter,
-                    "min_move_used": bt_min_move,
+                    "total_bt": total_bt,
                     "sample_errors": sample_errors,
                 }
 
@@ -3849,24 +3926,20 @@ elif selected_tab == TAB_OPTIONS[1]:
             movers = bt_res.get("movers", [])
             tomorrow_list = bt_res.get("tomorrow", [])
 
-            filter_note = (
-                f"एकूण **{bt_res.get('total_universe', 0)}** मधून > {bt_res.get('min_move_used', 2.0)}% मूव्ह असलेले फक्त **{bt_res.get('filtered_bt_cnt', 0)}** Day Gainers/Losers तपासले"
-                if bt_res.get("used_quote_prefilter")
-                else f"तपासलेले स्टॉक्स: **{bt_res.get('filtered_bt_cnt', 0)}**"
-            )
             st.caption(
-                f"📊 स्कॅन स्थिती: {filter_note} | "
-                f"डेटा मिळालेले: **{bt_res.get('fetched_cnt', 0)}** | "
-                f"निवडलेले Day Gainers/Losers: **{len(movers)}** | उद्याचे Watchlist स्टॉक्स: **{len(tomorrow_list)}**"
+                f"📊 API-Safe स्कॅन स्थिती: ७२३ मधून **{bt_res.get('min_mv', 2.0)}%–{bt_res.get('max_mv', 10.0)}%** रेंजमधील एकूण Gainers: **{bt_res.get('total_gainers_band', 0)}**, "
+                f"Losers: **{bt_res.get('total_losers_band', 0)}** | "
+                f"तपासलेले टॉप स्टॉक्स (Max 6): **{bt_res.get('total_bt', 0)}** | "
+                f"डेटा मिळालेले: **{bt_res.get('fetched_cnt', 0)}**"
             )
             if bt_res.get("fetched_cnt", 0) == 0:
-                st.error("⚠️ Fyers API मधून एकही स्टॉकचा ऐतिहासिक डेटा मिळालेला नाही. कृपया Access Token वैध आहे का किंवा API Rate Limit आली आहे का ते तपासा.")
+                st.error("⚠️ Fyers API मधून निवडलेल्या स्टॉक्सचा डेटा मिळालेला नाही. कृपया Access Token वैध आहे का ते तपासा.")
                 if bt_res.get("sample_errors"):
                     with st.expander("एरर तपशील पहा"):
                         for e_msg in bt_res["sample_errors"]:
                             st.code(e_msg)
 
-            # --- Focus Stock Deep Dive (e.g. MPHASIS) ---
+            # --- Focus Stock Deep Dive (if entered) ---
             f_stock = bt_res.get("focus_stock")
             f_data = bt_res.get("focus_result")
             if f_stock and f_data:
@@ -3875,73 +3948,51 @@ elif selected_tab == TAB_OPTIONS[1]:
                     fm = f_data["intraday_mover"]
                     st.success(
                         f"**{fm['Direction']}** | Open: ₹{fm['Open']} → Close/LTP: **₹{fm['Close_LTP']}** "
-                        f"(Day Chg: **{fm['Day_Chg_%']:+}%**, Intraday Body: **{fm['Intraday_Body_%']:+}%**, Vol: **{fm['Vol_x']}x**)"
+                        f"(Day Chg: **{fm['Day_Chg_%']:+}%**, Overall Parameter Fit: **{fm['Overall_Fit_%']}**)"
                     )
-                    c_f1, c_f2 = st.columns(2)
-                    with c_f1:
-                        st.info(f"**📅 गेल्या ५ दिवसांतील प्रमुख कारणे:**  \n{fm['5D_Triggers']}")
-                    with c_f2:
-                        st.info(f"**🗓️ गेल्या २ आठवड्यांतील (14 दिवस) प्रमुख कारणे:**  \n{fm['14D_Triggers']}")
-                elif f_data.get("tomorrow_candidate"):
-                    ft = f_data["tomorrow_candidate"]
-                    st.info(
-                        f"**{f_stock}** मध्ये आज {sel_dt} रोजी मोठी एकतर्फी मोमेंट नसली तरी उद्यासाठी सेटअप तयार होत आहे: "
-                        f"**{ft['Expected_Move']}** — {ft['Active_Patterns_&_SMC']}"
+                    st.caption(
+                        f"Parameter Fit Breakdown → Momentum(2-10%): **{fm['Momentum(2-10%)_%']}** | "
+                        f"Smart Money: **{fm['Smart_Money_%']}** | Candlestick: **{fm['Candlestick_%']}** | "
+                        f"Chart Pattern: **{fm['Chart_Pattern_%']}** | Volume Surge: **{fm['Volume_Surge_%']}**"
                     )
                 else:
-                    st.caption(f"{sel_dt} रोजी {f_stock} मध्ये किमान मोमेंट मर्यादेपेक्षा जास्त हालचाल किंवा नवीन सेटअप आढळला नाही.")
+                    st.caption(f"{sel_dt} रोजी {f_stock} हा {bt_res.get('min_mv', 2.0)}%–{bt_res.get('max_mv', 10.0)}% मोमेंट रेंजमध्ये नाही.")
                 st.divider()
 
-            # --- Top 3-4 Intraday Movers Root Cause Analysis ---
-            st.markdown(f"### 🏆 {sel_dt} रोजी इंट्राडे मध्ये मोठी मोमेंट केलेल्या टॉप {top_n_show} स्टॉक्सचे Root-Cause बॅकटेस्टिंग")
+            # --- Parameter-Wise Fit (%) Table for Top Gainers & Losers (Max 6) ---
+            st.markdown(f"### 🏆 {sel_dt} रोजी {bt_res.get('min_mv', 2.0)}% ते {bt_res.get('max_mv', 10.0)}% मोमेंट केलेल्या टॉप {len(movers)} स्टॉक्सचे Parameter Fit (%) विश्लेषण")
             if movers:
-                top_movers = movers[:top_n_show]
-                m_cols = st.columns(len(top_movers))
-                for idx_m, mv in enumerate(top_movers):
-                    with m_cols[idx_m]:
-                        st.metric(
-                            label=f"#{idx_m + 1} {mv['Stock']} ({mv['Group']})",
-                            value=f"₹{mv['Close_LTP']} ({mv['Day_Chg_%']:+}%)",
-                            delta=f"{mv['Direction']} | Vol {mv['Vol_x']}x"
-                        )
-                        st.caption(f"**कारण ({lb_d}D):** {mv['Primary_Reasons']}")
+                df_param_fit = pd.DataFrame(movers)[[
+                    "Direction", "Stock", "Group", "Close_LTP", "Day_Chg_%", "Intraday_Body_%", "Vol_x",
+                    "Overall_Fit_%", "Momentum(2-10%)_%", "Smart_Money_%", "Candlestick_%",
+                    "Chart_Pattern_%", "Volume_Surge_%", "Primary_Reasons", "Chart"
+                ]]
+                st.dataframe(
+                    df_param_fit,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
-                for idx_m, mv in enumerate(top_movers):
+                for idx_m, mv in enumerate(movers[:top_n_show]):
                     with st.expander(
-                        f"#{idx_m + 1} {mv['Direction']} | {mv['Stock']} (Day: {mv['Day_Chg_%']:+}%, Intraday: {mv['Intraday_Body_%']:+}%, Vol: {mv['Vol_x']}x) — मागील ५ दिवस व २ आठवड्यांचे संपूर्ण कारण",
-                        expanded=True
+                        f"#{idx_m + 1} {mv['Direction']} | {mv['Stock']} ({mv['Day_Chg_%']:+}%) — Overall Fit: {mv['Overall_Fit_%']} | "
+                        f"SMC: {mv['Smart_Money_%']}, Candle: {mv['Candlestick_%']}, Chart: {mv['Chart_Pattern_%']}, Vol: {mv['Volume_Surge_%']}",
+                        expanded=(idx_m < 2),
                     ):
                         st.markdown(f"**📅 गेल्या ५ दिवसांत काय घडले:** {mv['5D_Triggers']}")
                         st.markdown(f"**🗓️ गेल्या २ आठवड्यांत (14 दिवस) काय घडले:** {mv['14D_Triggers']}")
                         st.markdown(f"👉 [TradingView Chart उघडा ({mv['Stock']})]({mv['Chart']})")
-
-                df_movers_tbl = pd.DataFrame(movers[:15])[[
-                    "Direction", "Stock", "Group", "Sector", "Open", "Close_LTP",
-                    "Day_Chg_%", "Intraday_Body_%", "Vol_x", "Primary_Reasons", "Chart"
-                ]]
-                with st.expander("📊 आजच्या सर्व प्रमुख Intraday Movers ची तुलनात्मक यादी", expanded=False):
-                    st.dataframe(
-                        df_movers_tbl,
-                        column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                        use_container_width=True,
-                        hide_index=True
-                    )
             else:
-                st.info(f"{sel_dt} रोजी दिलेल्या मोमेंट मर्यादेनुसार कोणताही स्टॉक आढळला नाही. स्लाइडरमधून 'किमान Intraday मोमेंट (%)' थोडी कमी करून पुन्हा तपासा.")
+                st.info(f"{sel_dt} रोजी {bt_res.get('min_mv', 2.0)}% ते {bt_res.get('max_mv', 10.0)}% मोमेंट रेंजमध्ये कोणताही स्टॉक आढळला नाही.")
 
             st.divider()
 
-            # --- Tomorrow Watchlist: Stocks currently exhibiting the SAME drivers ---
-            st.markdown("### 🔮 उद्याच्या ट्रेडिंग दिवसासाठी (Next-Day Watchlist) लक्ष ठेवण्याजोगे स्टॉक्स")
-            st.caption(
-                "आजच्या दिवसात ज्या स्टॉक्समध्ये वरीलप्रमाणेच Smart Money Accumulation/Distribution, Liquidity Sweep, FVG, "
-                "Candlestick Pattern किंवा Chart Pattern तयार झाले आहेत — जे उद्या Bullish किंवा Bearish मोमेंट देऊ शकतात:"
-            )
-
-            # Prioritize stocks whose signature codes match today's winning movers & compute Match_%
+            # --- Tomorrow Watchlist: Parameter-wise Fit (%) ---
+            st.markdown("### 🔮 निवडलेल्या टॉप स्टॉक्समधील उद्यासाठी (Next-Day Watchlist) Parameter Fit (%)")
             winning_codes_bull = set()
             winning_codes_bear = set()
-            for mv in movers[:top_n_show]:
+            for mv in movers:
                 if mv.get("Bias") == "Bullish":
                     winning_codes_bull.update(mv.get("Signature_Codes", []))
                 else:
@@ -3957,55 +4008,29 @@ elif selected_tab == TAB_OPTIONS[1]:
                 overlap = len(tc_codes & ref_codes)
                 if ref_codes:
                     code_match_ratio = overlap / max(len(ref_codes), 1)
-                    score_strength_pct = min(tc["Setup_Score"] / 85.0, 1.0)
-                    match_pct = round(min(99.0, max(25.0, (code_match_ratio * 65.0) + (score_strength_pct * 35.0))), 1)
+                    score_strength_pct = min(tc["Setup_Score"] / 100.0, 1.0)
+                    match_pct = round(min(99.0, max(25.0, (code_match_ratio * 60.0) + (score_strength_pct * 40.0))), 1)
                 else:
-                    match_pct = round(min(95.0, max(30.0, (tc["Setup_Score"] / 85.0) * 100.0)), 1)
+                    match_pct = round(min(95.0, max(30.0, tc["Setup_Score"])), 1)
 
-                tc["Match_%"] = f"{match_pct}%"
-                tc["_match_num"] = match_pct
-                tc["Matched_With_Today_Movers"] = f"🔥 {overlap} समान पॅटर्न" if overlap > 0 else "📌 सक्रिय सेटअप"
+                tc["Overall_Match_%"] = f"{match_pct}%"
                 tc["_sort_key"] = (match_pct * 10.0) + tc["Setup_Score"]
 
             tomorrow_list.sort(key=lambda x: x["_sort_key"], reverse=True)
 
             if tomorrow_list:
-                col_tb, col_ts = st.columns(2)
-                bull_tmrw = [x for x in tomorrow_list if x["Expected_Move"].startswith("🟢")]
-                bear_tmrw = [x for x in tomorrow_list if x["Expected_Move"].startswith("🔴")]
-
-                with col_tb:
-                    st.markdown(f"#### 🟢 उद्यासाठी Bullish Watchlist ({len(bull_tmrw)} स्टॉक्स)")
-                    if bull_tmrw:
-                        df_tb = pd.DataFrame(bull_tmrw[:15])[[
-                            "Stock", "Group", "Match_%", "LTP", "Today_Chg_%", "Vol_x",
-                            "Matched_With_Today_Movers", "Active_Patterns_&_SMC", "Chart"
-                        ]]
-                        st.dataframe(
-                            df_tb,
-                            column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                            use_container_width=True,
-                            hide_index=True
-                        )
-                    else:
-                        st.info("उद्यासाठी Bullish सेटअप असलेला स्टॉक सध्या आढळला नाही.")
-
-                with col_ts:
-                    st.markdown(f"#### 🔴 उद्यासाठी Bearish Watchlist ({len(bear_tmrw)} स्टॉक्स)")
-                    if bear_tmrw:
-                        df_ts = pd.DataFrame(bear_tmrw[:15])[[
-                            "Stock", "Group", "Match_%", "LTP", "Today_Chg_%", "Vol_x",
-                            "Matched_With_Today_Movers", "Active_Patterns_&_SMC", "Chart"
-                        ]]
-                        st.dataframe(
-                            df_ts,
-                            column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                            use_container_width=True,
-                            hide_index=True
-                        )
-                    else:
-                        st.info("उद्यासाठी Bearish सेटअप असलेला स्टॉक सध्या आढळला नाही.")
+                df_tmrw = pd.DataFrame(tomorrow_list)[[
+                    "Expected_Move", "Stock", "Group", "LTP", "Today_Chg_%", "Vol_x",
+                    "Overall_Match_%", "Smart_Money_%", "Candlestick_%", "Chart_Pattern_%",
+                    "Volume_Surge_%", "Active_Patterns_&_SMC", "Chart"
+                ]]
+                st.dataframe(
+                    df_tmrw,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True,
+                )
             else:
-                st.info("सध्या उद्यासाठी समान पॅटर्न तयार होणारा स्टॉक आढळला नाही.")
+                st.info("निवडलेल्या टॉप स्टॉक्समध्ये उद्यासाठी नवीन पॅटर्न सेटअप तयार झालेला नाही.")
 
     render_backtesting_tab()
