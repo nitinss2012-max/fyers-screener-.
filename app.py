@@ -554,8 +554,8 @@ def build_deduplicated_combined_universe(fno_list, n500_list):
     return combined
 
 
-def get_candles(fyers, symbol, resolution, days_back):
-    end_date = datetime.now(IST)
+def get_candles(fyers, symbol, resolution, days_back, end_dt=None):
+    end_date = end_dt if end_dt is not None else datetime.now(IST)
     start_date = end_date - timedelta(days=days_back)
     data = {
         "symbol": symbol,
@@ -565,20 +565,21 @@ def get_candles(fyers, symbol, resolution, days_back):
         "range_to": end_date.strftime("%Y-%m-%d"),
         "cont_flag": "1"
     }
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             res = fyers.history(data=data)
             if res.get("s") == "ok" and "candles" in res and len(res["candles"]) > 0:
                 df = pd.DataFrame(res["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
                 df["datetime"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
                 return df
-            if "rate" in str(res.get("message", "")).lower() and attempt == 0:
-                time.sleep(0.35)
+            msg_low = str(res.get("message", "")).lower()
+            if ("rate" in msg_low or "limit" in msg_low or "many" in msg_low) and attempt < 2:
+                time.sleep(0.45 * (attempt + 1))
                 continue
             break
         except Exception:
-            if attempt == 0:
-                time.sleep(0.25)
+            if attempt < 2:
+                time.sleep(0.35 * (attempt + 1))
     return pd.DataFrame()
 
 
@@ -2508,25 +2509,46 @@ def _backtest_single_stock_worker(item, params):
     fyers = fyersModel.FyersModel(client_id=params["cid"], is_async=False, token=params["token"], log_path="")
     lookback_days = params["lookback_days"]
     target_date_str = params.get("target_date_str", "")
+    strict_close_pos = params.get("strict_close_pos", False)
 
     out = {
         "short_name": short_name,
         "src_tag": src_tag,
         "sector": sector,
+        "fetched": False,
+        "date_matched": False,
         "intraday_mover": None,
         "tomorrow_candidate": None,
+        "error": None,
     }
 
     try:
-        df_d = get_candles(fyers, fyers_symbol, "D", 75)
-        if df_d.empty or len(df_d) < lookback_days + 6:
+        end_dt_param = None
+        if target_date_str:
+            try:
+                parsed_d = datetime.strptime(target_date_str, "%Y-%m-%d").replace(tzinfo=IST)
+                end_dt_param = parsed_d + timedelta(days=1)
+            except Exception:
+                end_dt_param = None
+
+        df_d = get_candles(fyers, fyers_symbol, "D", 75, end_dt=end_dt_param)
+        if df_d.empty:
             return out
 
-        # If user selected a specific date (e.g., 2026-12-16), slice up to that date
+        df_d = df_d.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
+        out["fetched"] = True
+
+        # Slice strictly up to target_date_str if provided
         if target_date_str:
             df_d_filtered = df_d[df_d["datetime"].dt.strftime("%Y-%m-%d") <= target_date_str].reset_index(drop=True)
-            if len(df_d_filtered) >= lookback_days + 5:
-                df_d = df_d_filtered
+            if df_d_filtered.empty:
+                return out
+            df_d = df_d_filtered
+            if df_d["datetime"].dt.strftime("%Y-%m-%d").iloc[-1] == target_date_str:
+                out["date_matched"] = True
+
+        if len(df_d) < 3:
+            return out
 
         c_today = df_d.iloc[-1]
         c_yest = df_d.iloc[-2]
@@ -2545,24 +2567,57 @@ def _backtest_single_stock_worker(item, params):
 
         day_chg_pct = ((today_close - prev_close) / prev_close) * 100.0
         intraday_body_pct = ((today_close - today_open) / today_open) * 100.0 if today_open > 0 else 0.0
+        intraday_range_pct = ((today_high - today_low) / today_low) * 100.0 if today_low > 0 else 0.0
         day_range = today_high - today_low
         close_pos = ((today_close - today_low) / day_range) if day_range > 0 else 0.5
 
         tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
         date_lbl = c_today["datetime"].strftime("%d-%b-%Y")
 
-        # 1. Check if this stock made a strong Bullish or Bearish Intraday move today
-        is_bull_mover = (day_chg_pct >= params["min_move_pct"] and close_pos >= 0.60) or (intraday_body_pct >= params["min_move_pct"] and close_pos >= 0.65)
-        is_bear_mover = (day_chg_pct <= -params["min_move_pct"] and close_pos <= 0.40) or (intraday_body_pct <= -params["min_move_pct"] and close_pos <= 0.35)
+        min_mv = float(params["min_move_pct"])
+
+        # Flexible Intraday/Daily momentum check:
+        # Matches Day Change % (Close vs Prev Close), Intraday Body % (Close vs Open), OR strong Range % with directional bias
+        if strict_close_pos:
+            is_bull_mover = (day_chg_pct >= min_mv and close_pos >= 0.55) or (intraday_body_pct >= min_mv and close_pos >= 0.60)
+            is_bear_mover = (day_chg_pct <= -min_mv and close_pos <= 0.45) or (intraday_body_pct <= -min_mv and close_pos <= 0.40)
+        else:
+            is_bull_mover = (
+                (day_chg_pct >= min_mv)
+                or (intraday_body_pct >= min_mv)
+                or (intraday_range_pct >= min_mv * 1.25 and today_close > today_open and close_pos >= 0.55)
+            )
+            is_bear_mover = (
+                (day_chg_pct <= -min_mv)
+                or (intraday_body_pct <= -min_mv)
+                or (intraday_range_pct >= min_mv * 1.25 and today_close < today_open and close_pos <= 0.45)
+            )
+
+        # Resolve tie if both somehow triggered (e.g., gap down but strong green recovery)
+        if is_bull_mover and is_bear_mover:
+            if intraday_body_pct >= 0:
+                is_bear_mover = False
+            else:
+                is_bull_mover = False
 
         if is_bull_mover or is_bear_mover:
             m_bias = "Bullish" if is_bull_mover else "Bearish"
             reasons_5d, codes_5d, sc_5d = _detect_prior_window_drivers(df_d, lookback_days=5, bias=m_bias)
             reasons_14d, codes_14d, sc_14d = _detect_prior_window_drivers(df_d, lookback_days=14, bias=m_bias)
 
+            if not reasons_5d:
+                reasons_5d = [f"📊 आज {date_lbl} रोजी {round(day_chg_pct, 2):+}% मोमेंट (Vol {vol_mult}x)"]
+            if not reasons_14d:
+                reasons_14d = reasons_5d
+
             active_reasons = reasons_5d if lookback_days == 5 else reasons_14d
             active_codes = codes_5d | codes_14d
-            mover_strength = round(abs(day_chg_pct) * 12.0 + abs(intraday_body_pct) * 10.0 + vol_mult * 15.0 + max(sc_5d, sc_14d) * 0.4, 1)
+            mover_strength = round(
+                max(abs(day_chg_pct), abs(intraday_body_pct)) * 14.0
+                + vol_mult * 15.0
+                + max(sc_5d, sc_14d) * 0.4,
+                1,
+            )
 
             out["intraday_mover"] = {
                 "Mover_Score": mover_strength,
@@ -2576,6 +2631,7 @@ def _backtest_single_stock_worker(item, params):
                 "Close_LTP": round(today_close, 2),
                 "Day_Chg_%": round(day_chg_pct, 2),
                 "Intraday_Body_%": round(intraday_body_pct, 2),
+                "Range_%": round(intraday_range_pct, 2),
                 "Vol_x": vol_mult,
                 "5D_Triggers": " | ".join(reasons_5d),
                 "14D_Triggers": " | ".join(reasons_14d),
@@ -2601,8 +2657,8 @@ def _backtest_single_stock_worker(item, params):
                 "Chart": tv_url,
             }
 
-    except Exception:
-        pass
+    except Exception as e:
+        out["error"] = f"{short_name}: {e}"
 
     return out
 
@@ -3589,7 +3645,7 @@ elif selected_tab == TAB_OPTIONS[1]:
         with bt_c4:
             bt_focus_stock = st.text_input("विशिष्ट स्टॉक तपासा (ऐच्छिक, उदा. MPHASIS)", value="MPHASIS", key="bt_focus_sym").strip().upper()
 
-        bt_d1, bt_d2 = st.columns([1, 2])
+        bt_d1, bt_d2, bt_d3 = st.columns([1, 1.5, 1])
         with bt_d1:
             bt_date_in = st.date_input("तपासणीची तारीख (Date)", value=datetime.now(IST).date(), key="bt_dt_in")
         with bt_d2:
@@ -3598,6 +3654,13 @@ elif selected_tab == TAB_OPTIONS[1]:
                 ["दोन्ही (Top Bullish & Top Bearish)", "फक्त Bullish मोमेंट स्टॉक्स", "फक्त Bearish मोमेंट स्टॉक्स"],
                 index=0,
                 key="bt_dir_sel",
+            )
+        with bt_d3:
+            bt_strict_close = st.checkbox(
+                "🎯 फक्त Strong Close (Day High/Low जवळ बंद) अट लावा",
+                value=False,
+                key="bt_strict_cp",
+                help="हे बंद ठेवल्यास Gap-Up/Gap-Down किंवा Intraday मध्ये किमान % पेक्षा जास्त हालचाल झालेले सर्व स्टॉक्स दिसतील.",
             )
 
         if st.button("🔬 Intraday बॅकटेस्टिंग व उद्याचे Watchlist स्टॉक्स शोधा", type="primary", use_container_width=True):
@@ -3614,6 +3677,7 @@ elif selected_tab == TAB_OPTIONS[1]:
                     "lookback_days": bt_lookback_days,
                     "min_move_pct": bt_min_move,
                     "target_date_str": bt_date_in.strftime("%Y-%m-%d"),
+                    "strict_close_pos": bt_strict_close,
                 }
 
                 # Ensure focus stock (e.g., MPHASIS) is always included in the scan list
@@ -3626,21 +3690,32 @@ elif selected_tab == TAB_OPTIONS[1]:
                 movers_all = []
                 tomorrow_all = []
                 focus_result = None
+                fetched_cnt = 0
+                date_matched_cnt = 0
+                sample_errors = []
 
                 total_bt = len(scan_list)
                 prog_bt = st.progress(0)
                 stat_bt = st.empty()
 
-                with ThreadPoolExecutor(max_workers=14) as ex_bt:
+                # Use 6 workers instead of 14 to prevent Fyers API rate-limit drops
+                with ThreadPoolExecutor(max_workers=6) as ex_bt:
                     futs = {ex_bt.submit(_backtest_single_stock_worker, it, bt_params): it for it in scan_list}
                     done_bt = 0
                     for fut in as_completed(futs):
                         done_bt += 1
                         if done_bt % 20 == 0 or done_bt == total_bt:
                             prog_bt.progress(done_bt / total_bt)
-                            stat_bt.caption(f"🔬 बॅकटेस्टिंग सुरू आहे: {done_bt}/{total_bt} स्टॉक्सचे मागील {bt_lookback_days} दिवसांचे पॅटर्न तपासले...")
+                            stat_bt.caption(f"🔬 बॅकटेस्टिंग सुरू आहे: {done_bt}/{total_bt} स्टॉक्स तपासले (डेटा मिळालेले: {fetched_cnt})...")
 
                         res_b = fut.result()
+                        if res_b.get("fetched"):
+                            fetched_cnt += 1
+                        if res_b.get("date_matched"):
+                            date_matched_cnt += 1
+                        if res_b.get("error") and len(sample_errors) < 5:
+                            sample_errors.append(res_b["error"])
+
                         if bt_focus_stock and res_b["short_name"] == bt_focus_stock.replace("NSE:", "").replace("-EQ", ""):
                             focus_result = res_b
 
@@ -3670,6 +3745,10 @@ elif selected_tab == TAB_OPTIONS[1]:
                     "focus_result": focus_result,
                     "movers": movers_all,
                     "tomorrow": tomorrow_all,
+                    "fetched_cnt": fetched_cnt,
+                    "date_matched_cnt": date_matched_cnt,
+                    "total_bt": total_bt,
+                    "sample_errors": sample_errors,
                 }
 
         bt_res = st.session_state.get("backtest_results")
@@ -3679,6 +3758,19 @@ elif selected_tab == TAB_OPTIONS[1]:
             top_n_show = bt_res["top_n"]
             movers = bt_res.get("movers", [])
             tomorrow_list = bt_res.get("tomorrow", [])
+
+            st.caption(
+                f"📊 स्कॅन स्थिती: एकूण **{bt_res.get('total_bt', 0)}** स्टॉक्स | "
+                f"डेटा मिळालेले: **{bt_res.get('fetched_cnt', 0)}** | "
+                f"{sel_dt} ची कॅन्डल जुळलेले: **{bt_res.get('date_matched_cnt', 0)}** | "
+                f"मोमेंट स्टॉक्स: **{len(movers)}** | उद्याचे Watchlist स्टॉक्स: **{len(tomorrow_list)}**"
+            )
+            if bt_res.get("fetched_cnt", 0) == 0:
+                st.error("⚠️ Fyers API मधून एकही स्टॉकचा ऐतिहासिक डेटा मिळालेला नाही. कृपया Access Token वैध आहे का किंवा API Rate Limit आली आहे का ते तपासा.")
+                if bt_res.get("sample_errors"):
+                    with st.expander("एरर तपशील पहा"):
+                        for e_msg in bt_res["sample_errors"]:
+                            st.code(e_msg)
 
             # --- Focus Stock Deep Dive (e.g. MPHASIS) ---
             f_stock = bt_res.get("focus_stock")
