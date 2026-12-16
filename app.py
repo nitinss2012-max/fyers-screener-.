@@ -15,8 +15,7 @@ from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="भारत मार्केट", page_icon="📊", layout="wide")
 
-# Disable Streamlit's built-in screen dimming/fading during script or fragment execution
-# & Style st.tabs so all 5 tabs appear stacked vertically one below another cleanly
+# Disable Streamlit's built-in screen dimming/fading & apply compact Marathi header / heading font sizes
 st.markdown(
     """
     <style>
@@ -28,49 +27,32 @@ st.markdown(
         filter: none !important;
         transition: none !important;
     }
-
-    /* Compact Marathi Title */
     .bharat-market-title {
         font-size: 1.15rem !important;
         font-weight: 700 !important;
-        margin: 0 0 0.45rem 0 !important;
+        margin: 0 0 0.35rem 0 !important;
         padding: 0 !important;
         line-height: 1.3 !important;
     }
-
-    /* Stack the 5 main navigation tabs vertically (one below another) */
-    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] {
-        display: flex !important;
-        flex-direction: column !important;
-        align-items: stretch !important;
-        gap: 6px !important;
-        border-bottom: none !important;
-        margin-bottom: 10px !important;
+    div[data-testid="stAppViewBlockContainer"] h1 {
+        font-size: 1.15rem !important;
+        line-height: 1.3 !important;
     }
-
-    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] button[data-baseweb="tab"] {
-        width: 100% !important;
-        justify-content: flex-start !important;
-        text-align: left !important;
-        padding: 9px 14px !important;
-        border-radius: 8px !important;
-        border: 1px solid rgba(128, 128, 128, 0.28) !important;
-        background-color: rgba(128, 128, 128, 0.06) !important;
+    div[data-testid="stAppViewBlockContainer"] h2 {
+        font-size: 1.02rem !important;
+        line-height: 1.3 !important;
+    }
+    div[data-testid="stAppViewBlockContainer"] h3 {
         font-size: 0.94rem !important;
+        line-height: 1.3 !important;
+    }
+    div[data-testid="stAppViewBlockContainer"] h4 {
+        font-size: 0.88rem !important;
+        line-height: 1.3 !important;
+    }
+    div[data-testid="stExpander"] details summary p {
+        font-size: 0.92rem !important;
         font-weight: 600 !important;
-        white-space: normal !important;
-        height: auto !important;
-        min-height: 40px !important;
-    }
-
-    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] button[data-baseweb="tab"][aria-selected="true"] {
-        border-color: #ff4b4b !important;
-        background-color: rgba(255, 75, 75, 0.12) !important;
-    }
-
-    /* Hide default horizontal sliding highlight bar */
-    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] div[data-baseweb="tab-highlight"] {
-        display: none !important;
     }
     </style>
     """,
@@ -2714,13 +2696,15 @@ st.caption(
     f"🤖 Background Worker स्थिती: **{'सक्रिय (Screen Off मध्येही चालू)' if store.get('bg_worker_enabled', True) else 'बंद'}** | शेवटचा बॅकग्राउंड स्कॅन: **{last_bg_info}**"
 )
 
-tab_indices, tab_sectorial_flow, tab_combined_screener, tab_news, tab_backtest = st.tabs([
-    "1️⃣ Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
-    "2️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)",
-    "3️⃣ Combined FnO + Nifty 500 Screener (Intraday SMC + Swing Trade)",
-    "4️⃣ Next-Day High-Impact Stock News (Mon–Sun)",
-    "5️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D Root Cause)",
-])
+# सर्व ५ टॅब एका खालोखाल एक (Vertical Stacked Tabs) — कोणत्याही टॅबवर क्लिक केल्यास त्याचे कंटेंट त्याच टॅबमध्ये उघडेल
+if "active_vertical_tab" not in st.session_state:
+    st.session_state["active_vertical_tab"] = 1
+
+tab_indices = st.expander("1️⃣ Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)", expanded=(st.session_state["active_vertical_tab"] == 1))
+tab_sectorial_flow = st.expander("2️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)", expanded=(st.session_state["active_vertical_tab"] == 2))
+tab_combined_screener = st.expander("3️⃣ Combined FnO + Nifty 500 Screener (Intraday SMC + Swing Trade)", expanded=(st.session_state["active_vertical_tab"] == 3))
+tab_news = st.expander("4️⃣ Next-Day High-Impact Stock News (Mon–Sun)", expanded=(st.session_state["active_vertical_tab"] == 4))
+tab_backtest = st.expander("5️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D Root Cause)", expanded=(st.session_state["active_vertical_tab"] == 5))
 
 # ==============================================================================
 # TAB 1: NIFTY, BANKNIFTY, SENSEX - OI S&R + PREV DAY OHLC / MAJOR LEVEL ALERTS
