@@ -554,6 +554,57 @@ def build_deduplicated_combined_universe(fno_list, n500_list):
     return combined
 
 
+def _fetch_nse_daily_candles_fallback(short_symbol, days_back=65, end_dt=None):
+    """
+    Fetches historical daily OHLCV candles directly from NSE equity historical API
+    when Fyers daily API limit (-360) is exhausted or Fyers history returns empty.
+    """
+    try:
+        end_date = end_dt if end_dt is not None else datetime.now(IST)
+        start_date = end_date - timedelta(days=days_back)
+        from_str = start_date.strftime("%d-%m-%Y")
+        to_str = end_date.strftime("%d-%m-%Y")
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": f"https://www.nseindia.com/get-quotes/equity?symbol={urllib.parse.quote(short_symbol)}",
+        }
+        sess = requests.Session()
+        sess.get("https://www.nseindia.com", headers=headers, timeout=6)
+        url = (
+            f"https://www.nseindia.com/api/historical/cm/equity?symbol={urllib.parse.quote(short_symbol)}"
+            f"&series=[%22EQ%22]&from={from_str}&to={to_str}"
+        )
+        resp = sess.get(url, headers=headers, timeout=10)
+        if resp.status_code == 200:
+            payload = resp.json()
+            rows = payload.get("data", [])
+            if rows:
+                records = []
+                for r in rows:
+                    dt_str = r.get("CH_TIMESTAMP")
+                    if not dt_str:
+                        continue
+                    dt_obj = datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=IST)
+                    records.append({
+                        "timestamp": int(dt_obj.timestamp()),
+                        "open": float(r.get("CH_OPENING_PRICE", 0) or 0),
+                        "high": float(r.get("CH_TRADE_HIGH_PRICE", 0) or 0),
+                        "low": float(r.get("CH_TRADE_LOW_PRICE", 0) or 0),
+                        "close": float(r.get("CH_CLOSING_PRICE", 0) or 0),
+                        "volume": float(r.get("CH_TOT_TRADED_QTY", 0) or 0),
+                        "datetime": dt_obj,
+                    })
+                if records:
+                    df = pd.DataFrame(records).sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
+                    return df
+    except Exception:
+        pass
+    return pd.DataFrame()
+
+
 def get_candles(fyers, symbol, resolution, days_back, end_dt=None):
     end_date = end_dt if end_dt is not None else datetime.now(IST)
     start_date = end_date - timedelta(days=days_back)
@@ -2010,6 +2061,8 @@ def _server_background_worker(universe_snapshot):
             full_day_on = bool(st_cfg.get("bg_scan_full_day", True))
 
             cur_t = now_ist.time()
+            # Strictly only run during active NSE trading windows (9:15–9:45 AM & 3:00–3:25 PM, or indices up to 3:30 PM)
+            # Outside 3:30 PM, background worker pauses completely to preserve Fyers 5,000 req/day quota for post-market analysis
             in_intraday_win = (dt_time(9, 15) <= cur_t <= dt_time(9, 45))
             in_swing_win = (dt_time(15, 0) <= cur_t <= dt_time(15, 25))
             in_market = (now_ist.weekday() < 5) and (in_intraday_win or in_swing_win or (full_day_on and dt_time(9, 15) <= cur_t <= dt_time(15, 30)))
@@ -2323,11 +2376,24 @@ def _fetch_nse_top_gainers_losers_fallback(stock_universe, min_pct=2.0, max_pct=
 
 def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, bias_choice="दोन्ही", max_stocks=6):
     """
-    Uses Fyers bulk `quotes` API (50 symbols per request -> only ~15 lightweight calls for 723 stocks)
-    to quickly identify Top Gainers & Top Losers moving between `min_pct`% and `max_pct`%.
-    Falls back to NSE Nifty 500 market snapshot if Fyers quotes returns 0 after market close.
+    Identifies Top Gainers & Top Losers moving between `min_pct`% and `max_pct`% (capped at `max_stocks` <= 6).
+    Uses zero-quota NSE snapshot first when market is closed (after 3:30 PM IST) to preserve Fyers 5,000 req/day quota,
+    and automatically falls back to NSE if Fyers returns rate/daily limit (-360).
     Returns (selected_items_max_6, total_gainers_in_band, total_losers_in_band, quote_api_error).
     """
+    now_ist = datetime.now(IST)
+    is_market_open = (now_ist.weekday() < 5) and (dt_time(9, 15) <= now_ist.time() <= dt_time(15, 35))
+    if not is_market_open:
+        nse_sel, nse_g, nse_l = _fetch_nse_top_gainers_losers_fallback(
+            stock_universe=stock_universe,
+            min_pct=min_pct,
+            max_pct=max_pct,
+            bias_choice=bias_choice,
+            max_stocks=max_stocks,
+        )
+        if nse_sel:
+            return nse_sel, nse_g, nse_l, None
+
     gainers = []
     losers = []
     quote_api_error = None
@@ -2762,8 +2828,9 @@ def _backtest_single_stock_worker(item, params):
                 end_dt_param = None
 
         df_d = get_candles(fyers, fyers_symbol, "D", 65, end_dt=end_dt_param)
+        data_source_lbl = "Fyers"
         if df_d.empty:
-            # Capture exact Fyers API response message for clear user diagnosis
+            # Capture Fyers diagnostic message and automatically fall back to NSE historical daily data
             try:
                 end_d_dbg = end_dt_param if end_dt_param is not None else datetime.now(IST)
                 start_d_dbg = end_d_dbg - timedelta(days=65)
@@ -2778,7 +2845,11 @@ def _backtest_single_stock_worker(item, params):
                 out["error"] = f"{fyers_symbol} -> {raw_resp}"
             except Exception as dbg_e:
                 out["error"] = f"{fyers_symbol} -> {dbg_e}"
-            return out
+
+            df_d = _fetch_nse_daily_candles_fallback(short_name, days_back=65, end_dt=end_dt_param)
+            if df_d.empty:
+                return out
+            data_source_lbl = "NSE Fallback"
 
         df_d = df_d.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
         out["fetched"] = True
@@ -2847,6 +2918,7 @@ def _backtest_single_stock_worker(item, params):
                 "Date": date_lbl,
                 "Stock": short_name,
                 "Group": src_tag,
+                "Data_Src": data_source_lbl,
                 "Sector": sector,
                 "Open": round(today_open, 2),
                 "Close_LTP": round(today_close, 2),
@@ -2876,6 +2948,7 @@ def _backtest_single_stock_worker(item, params):
                 "Expected_Move": tmrw_eval["Expected_Move"],
                 "Stock": short_name,
                 "Group": src_tag,
+                "Data_Src": data_source_lbl,
                 "Sector": sector,
                 "LTP": tmrw_eval["LTP"],
                 "Today_Chg_%": tmrw_eval["Today_Chg_%"],
@@ -3901,6 +3974,7 @@ elif selected_tab == TAB_OPTIONS[1]:
                 key="bt_dir_sel",
             )
 
+        st.info("💡 **API Quota बचत टिप:** दुपारी ३:३० PM नंतर अ‍ॅप आपोआप NSE डेटाचा वापर करून तुमचा Fyers ५,०००/दिवस कोटा सुरक्षित ठेवते, आणि Fyers कोटा संपल्यास (`-360`) आपोआप NSE Historical डेटावरून निकाल दाखवते.")
         if st.button("🔬 Top Gainers & Losers (2%–10%, Max 6) बॅकटेस्टिंग व Parameter % काढा", type="primary", use_container_width=True):
             current_store = load_store()
             active_token = current_store.get("access_token", "").strip()
