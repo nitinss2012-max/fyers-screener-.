@@ -2258,14 +2258,79 @@ def _scan_single_stock_worker(item, params):
 
 
 
+def _fetch_nse_top_gainers_losers_fallback(stock_universe, min_pct=2.0, max_pct=10.0, bias_choice="दोन्ही", max_stocks=6):
+    """
+    Fallback when Fyers live quotes returns 0 (e.g. late night / post-market hours).
+    Fetches official NSE Nifty 500 equity data to find real Top Gainers & Losers in the 2%–10% band,
+    mapped directly to the user's `stock_universe`.
+    """
+    gainers = []
+    losers = []
+    short_to_item = {it[1]: it for it in stock_universe}
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+        }
+        sess = requests.Session()
+        sess.get("https://www.nseindia.com", headers=headers, timeout=6)
+        resp = sess.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%20500", headers=headers, timeout=8)
+        if resp.status_code == 200:
+            payload = resp.json()
+            for row in payload.get("data", []):
+                sym = str(row.get("symbol", "")).strip().upper()
+                if sym in ("NIFTY 500", "") or sym not in short_to_item:
+                    continue
+                p_chg = row.get("pChange")
+                if p_chg is None:
+                    continue
+                p_chg = float(p_chg)
+                if min_pct <= abs(p_chg) <= max_pct:
+                    rec = (abs(p_chg), p_chg, short_to_item[sym])
+                    if p_chg >= min_pct:
+                        gainers.append(rec)
+                    elif p_chg <= -min_pct:
+                        losers.append(rec)
+    except Exception:
+        pass
+
+    gainers.sort(key=lambda x: x[0], reverse=True)
+    losers.sort(key=lambda x: x[0], reverse=True)
+
+    selected = []
+    if bias_choice.startswith("फक्त Bullish"):
+        selected = [x[2] for x in gainers[:max_stocks]]
+    elif bias_choice.startswith("फक्त Bearish"):
+        selected = [x[2] for x in losers[:max_stocks]]
+    else:
+        half_g = max_stocks // 2
+        half_l = max_stocks - half_g
+        selected = [x[2] for x in gainers[:half_g]] + [x[2] for x in losers[:half_l]]
+        if len(selected) < max_stocks:
+            used = {x[0] for x in selected}
+            rem = sorted(gainers[half_g:] + losers[half_l:], key=lambda x: x[0], reverse=True)
+            for _, _, it in rem:
+                if it[0] not in used:
+                    selected.append(it)
+                    used.add(it[0])
+                    if len(selected) >= max_stocks:
+                        break
+
+    return selected[:max_stocks], len(gainers), len(losers)
+
+
 def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, bias_choice="दोन्ही", max_stocks=6):
     """
     Uses Fyers bulk `quotes` API (50 symbols per request -> only ~15 lightweight calls for 723 stocks)
     to quickly identify Top Gainers & Top Losers moving between `min_pct`% and `max_pct`%.
-    Returns up to `max_stocks` (<= 6) stocks to avoid history API rate limits.
+    Falls back to NSE Nifty 500 market snapshot if Fyers quotes returns 0 after market close.
+    Returns (selected_items_max_6, total_gainers_in_band, total_losers_in_band, quote_api_error).
     """
     gainers = []
     losers = []
+    quote_api_error = None
     chunk_size = 50
     sym_to_item = {it[0]: it for it in stock_universe}
     all_syms = [it[0] for it in stock_universe]
@@ -2291,7 +2356,6 @@ def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, 
                         continue
                     chp = float(chp)
 
-                    # Also check intraday body % from open
                     body_pct = ((lp - open_p) / open_p) * 100.0 if (open_p > 0 and lp > 0) else chp
                     effective_pct = chp if abs(chp) >= abs(body_pct) else body_pct
 
@@ -2302,8 +2366,12 @@ def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, 
                             gainers.append(rec)
                         elif effective_pct <= -min_pct:
                             losers.append(rec)
-        except Exception:
-            pass
+            else:
+                if quote_api_error is None:
+                    quote_api_error = f"Fyers Quotes API Response: {res}"
+        except Exception as e:
+            if quote_api_error is None:
+                quote_api_error = f"Fyers Quotes Exception: {e}"
         time.sleep(0.08)
 
     gainers.sort(key=lambda x: x[0], reverse=True)
@@ -2320,7 +2388,6 @@ def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, 
         sel_g = [x[2] for x in gainers[:half_g]]
         sel_l = [x[2] for x in losers[:half_l]]
         selected = sel_g + sel_l
-        # Fill up to max_stocks if one side has fewer candidates
         if len(selected) < max_stocks:
             used = {x[0] for x in selected}
             rem_pool = sorted(gainers[half_g:] + losers[half_l:], key=lambda x: x[0], reverse=True)
@@ -2331,7 +2398,18 @@ def _fetch_bulk_quotes_movers(fyers, stock_universe, min_pct=2.0, max_pct=10.0, 
                     if len(selected) >= max_stocks:
                         break
 
-    return selected[:max_stocks], len(gainers), len(losers)
+    if not selected:
+        nse_sel, nse_g, nse_l = _fetch_nse_top_gainers_losers_fallback(
+            stock_universe=stock_universe,
+            min_pct=min_pct,
+            max_pct=max_pct,
+            bias_choice=bias_choice,
+            max_stocks=max_stocks,
+        )
+        if nse_sel:
+            return nse_sel, nse_g, nse_l, quote_api_error
+
+    return selected[:max_stocks], len(gainers), len(losers), quote_api_error
 
 
 def _compute_parameter_fit_breakdown(df_d, lookback_days=14, bias="Bullish", min_pct=2.0, max_pct=10.0):
@@ -2685,6 +2763,21 @@ def _backtest_single_stock_worker(item, params):
 
         df_d = get_candles(fyers, fyers_symbol, "D", 65, end_dt=end_dt_param)
         if df_d.empty:
+            # Capture exact Fyers API response message for clear user diagnosis
+            try:
+                end_d_dbg = end_dt_param if end_dt_param is not None else datetime.now(IST)
+                start_d_dbg = end_d_dbg - timedelta(days=65)
+                raw_resp = fyers.history(data={
+                    "symbol": fyers_symbol,
+                    "resolution": "D",
+                    "date_format": "1",
+                    "range_from": start_d_dbg.strftime("%Y-%m-%d"),
+                    "range_to": end_d_dbg.strftime("%Y-%m-%d"),
+                    "cont_flag": "1",
+                })
+                out["error"] = f"{fyers_symbol} -> {raw_resp}"
+            except Exception as dbg_e:
+                out["error"] = f"{fyers_symbol} -> {dbg_e}"
             return out
 
         df_d = df_d.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
@@ -3820,8 +3913,8 @@ elif selected_tab == TAB_OPTIONS[1]:
                 stat_bt = st.empty()
                 stat_bt.caption(f"⚡ पायरी १: ७२३ स्टॉक्समधून {bt_min_move}% ते {bt_max_move}% मोमेंट करणारे Top Gainers & Losers शोधत आहे...")
 
-                # Step 1: Fast bulk quotes pre-filter -> picks at most `bt_top_n` (<= 6) stocks
-                shortlisted_items, total_gainers_band, total_losers_band = _fetch_bulk_quotes_movers(
+                # Step 1: Fast bulk quotes pre-filter (with NSE fallback) -> picks at most `bt_top_n` (<= 6) stocks
+                shortlisted_items, total_gainers_band, total_losers_band, quote_api_err = _fetch_bulk_quotes_movers(
                     fyers=fyers_bt,
                     stock_universe=merged_unique_list,
                     min_pct=bt_min_move,
@@ -3829,6 +3922,10 @@ elif selected_tab == TAB_OPTIONS[1]:
                     bias_choice=bt_bias_choice,
                     max_stocks=min(int(bt_top_n), 6),
                 )
+                if quote_api_err:
+                    sample_errors = [quote_api_err]
+                else:
+                    sample_errors = []
 
                 # Fallback if quotes API returned empty (e.g., after market hours/holiday or historical date)
                 if not shortlisted_items:
@@ -3857,7 +3954,6 @@ elif selected_tab == TAB_OPTIONS[1]:
                 focus_result = None
                 fetched_cnt = 0
                 date_matched_cnt = 0
-                sample_errors = []
 
                 total_bt = len(shortlisted_items)
                 prog_bt = st.progress(0)
@@ -3933,11 +4029,10 @@ elif selected_tab == TAB_OPTIONS[1]:
                 f"डेटा मिळालेले: **{bt_res.get('fetched_cnt', 0)}**"
             )
             if bt_res.get("fetched_cnt", 0) == 0:
-                st.error("⚠️ Fyers API मधून निवडलेल्या स्टॉक्सचा डेटा मिळालेला नाही. कृपया Access Token वैध आहे का ते तपासा.")
+                st.error("⚠️ Fyers API मधून निवडलेल्या स्टॉक्सचा डेटा मिळालेला नाही. खालील Fyers API प्रतिसाद तपासा (Token Expired किंवा App ID फॉरमॅट तपासा):")
                 if bt_res.get("sample_errors"):
-                    with st.expander("एरर तपशील पहा"):
-                        for e_msg in bt_res["sample_errors"]:
-                            st.code(e_msg)
+                    for e_msg in bt_res["sample_errors"][:3]:
+                        st.code(e_msg)
 
             # --- Focus Stock Deep Dive (if entered) ---
             f_stock = bt_res.get("focus_stock")
