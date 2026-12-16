@@ -15,7 +15,7 @@ from fyers_apiv3 import fyersModel
 
 st.set_page_config(page_title="भारत मार्केट", page_icon="📊", layout="wide")
 
-# Disable Streamlit's built-in screen dimming/fading & apply compact Marathi header / heading font sizes
+# Disable Streamlit's built-in screen dimming/fading + Vertical Stacked Tabs + Compact Heading Sizes
 st.markdown(
     """
     <style>
@@ -27,39 +27,55 @@ st.markdown(
         filter: none !important;
         transition: none !important;
     }
-    .bharat-market-title {
-        font-size: 1.15rem !important;
-        font-weight: 700 !important;
-        margin: 0 0 0.35rem 0 !important;
-        padding: 0 !important;
+
+    /* Make all headings more compact */
+    .stApp h1 {
+        font-size: 1.35rem !important;
         line-height: 1.3 !important;
+        margin-bottom: 0.35rem !important;
     }
-    div[data-testid="stAppViewBlockContainer"] h1 {
-        font-size: 1.15rem !important;
+    .stApp h2 {
+        font-size: 1.12rem !important;
         line-height: 1.3 !important;
+        margin-bottom: 0.3rem !important;
     }
-    div[data-testid="stAppViewBlockContainer"] h2 {
-        font-size: 1.02rem !important;
+    .stApp h3 {
+        font-size: 1.0rem !important;
         line-height: 1.3 !important;
+        margin-bottom: 0.25rem !important;
     }
-    div[data-testid="stAppViewBlockContainer"] h3 {
-        font-size: 0.94rem !important;
-        line-height: 1.3 !important;
-    }
-    div[data-testid="stAppViewBlockContainer"] h4 {
-        font-size: 0.88rem !important;
-        line-height: 1.3 !important;
-    }
-    div[data-testid="stExpander"] details summary p {
+    .stApp h4 {
         font-size: 0.92rem !important;
-        font-weight: 600 !important;
+        line-height: 1.25 !important;
+        margin-bottom: 0.2rem !important;
+    }
+
+    /* Vertical stacked navigation buttons styling */
+    div[data-testid="stRadio"] > div[role="radiogroup"] {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        width: 100%;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label {
+        background-color: rgba(128, 128, 128, 0.08);
+        border: 1px solid rgba(128, 128, 128, 0.22);
+        border-radius: 8px;
+        padding: 8px 14px;
+        width: 100%;
+        cursor: pointer;
+        transition: all 0.15s ease;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] > label:hover {
+        border-color: #ff4b4b;
+        background-color: rgba(255, 75, 75, 0.08);
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.markdown('<div class="bharat-market-title">📊 भारत मार्केट</div>', unsafe_allow_html=True)
+st.markdown("<div style='font-size:1.25rem; font-weight:700; margin-bottom:0.25rem;'>📊 भारत मार्केट</div>", unsafe_allow_html=True)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
@@ -2678,8 +2694,8 @@ with st.expander("📲 Background Mobile & Telegram Notification Settings (स�
             st.rerun()
     with col_n_btn2:
         if st.button("🔔 Test Notification पाठवा"):
-            ok_tg, msg_tg = send_telegram_alert(tg_token_in, tg_chat_in, "🔔 <b>भारत मार्केट</b>: Telegram Background Alert Test यशस्वी!")
-            ok_pu, msg_pu = send_mobile_push_alert(ntfy_topic_in, "भारत मार्केट अलर्ट", "मोबाईल नोटिफिकेशन विंडो टेस्ट यशस्वी!")
+            ok_tg, msg_tg = send_telegram_alert(tg_token_in, tg_chat_in, "🔔 <b>Bharat Market</b>: Telegram Background Alert Test यशस्वी!")
+            ok_pu, msg_pu = send_mobile_push_alert(ntfy_topic_in, "Bharat Market Alert", "मोबाईल नोटिफिकेशन विंडो टेस्ट यशस्वी!")
             st.info(f"Telegram: {'✅ ' + msg_tg if ok_tg else '⚠️ ' + msg_tg} | Mobile Push: {'✅ ' + msg_pu if ok_pu else '⚠️ ' + msg_pu}")
 
 
@@ -2696,20 +2712,26 @@ st.caption(
     f"🤖 Background Worker स्थिती: **{'सक्रिय (Screen Off मध्येही चालू)' if store.get('bg_worker_enabled', True) else 'बंद'}** | शेवटचा बॅकग्राउंड स्कॅन: **{last_bg_info}**"
 )
 
-# सर्व ५ टॅब एका खालोखाल एक (Vertical Stacked Tabs) — कोणत्याही टॅबवर क्लिक केल्यास त्याचे कंटेंट त्याच टॅबमध्ये उघडेल
-if "active_vertical_tab" not in st.session_state:
-    st.session_state["active_vertical_tab"] = 1
+TAB_OPTIONS = [
+    "1️⃣ Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
+    "2️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D Root Cause)",
+    "3️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)",
+    "4️⃣ Combined FnO + Nifty 500 Screener (Intraday SMC + Swing Trade)",
+    "5️⃣ Next-Day High-Impact Stock News (Mon–Sun)",
+]
 
-tab_indices = st.expander("1️⃣ Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)", expanded=(st.session_state["active_vertical_tab"] == 1))
-tab_sectorial_flow = st.expander("2️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)", expanded=(st.session_state["active_vertical_tab"] == 2))
-tab_combined_screener = st.expander("3️⃣ Combined FnO + Nifty 500 Screener (Intraday SMC + Swing Trade)", expanded=(st.session_state["active_vertical_tab"] == 3))
-tab_news = st.expander("4️⃣ Next-Day High-Impact Stock News (Mon–Sun)", expanded=(st.session_state["active_vertical_tab"] == 4))
-tab_backtest = st.expander("5️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D Root Cause)", expanded=(st.session_state["active_vertical_tab"] == 5))
+selected_tab = st.radio(
+    "विभाग निवडा (Select Tab):",
+    TAB_OPTIONS,
+    index=0,
+    label_visibility="collapsed",
+    key="main_vertical_tab_nav",
+)
 
 # ==============================================================================
 # TAB 1: NIFTY, BANKNIFTY, SENSEX - OI S&R + PREV DAY OHLC / MAJOR LEVEL ALERTS
 # ==============================================================================
-with tab_indices:
+if selected_tab == TAB_OPTIONS[0]:
     st.subheader("📈 Nifty 50, BankNifty & Sensex — OI Support/Resistance व Level Breakout/Pattern Alerts")
     st.caption(
         "फक्त पूर्ण बंद झालेल्या (Closed) 5m कॅन्डलवर मागील दिवसांचे OHLC व Major Levels (Pivot, R1/S1, OI S&R, Round Levels) "
@@ -2844,8 +2866,8 @@ with tab_indices:
 # ==============================================================================
 # TAB 2: SECTORIAL INSTITUTIONAL FLOW (POST-15M STRONG SECTORS & STOCKS)
 # ==============================================================================
-with tab_sectorial_flow:
-    st.subheader("🏦 टॅब २: Sectorial Institutional Money Flow (पहिल्या १५ मिनिटांनंतरचे Strong Sectors व Stocks)")
+elif selected_tab == TAB_OPTIONS[2]:
+    st.subheader("🏦 टॅब ३: Sectorial Institutional Money Flow (पहिल्या १५ मिनिटांनंतरचे Strong Sectors व Stocks)")
     st.caption(
         "दररोज सकाळी ९:१५ ते ९:३० (पहिल्या १५ मिनिटांनंतर) ज्या सेक्टरियल इंडेक्समध्ये मोठे गुंतवणूकदार (Institutional Investors) "
         "जास्त प्रमाणात पैसे टाकत आहेत किंवा विक्री करत आहेत ते सेक्टर रँकनुसार दाखवतो आणि त्या सेक्टर्समधील सर्वात Strong स्टॉक्स शोधतो."
@@ -2960,10 +2982,10 @@ with tab_sectorial_flow:
 # ==============================================================================
 # TAB 3: COMBINED FnO + NIFTY 500 SCREENER (ISOLATED FRAGMENT - ZERO DIMMING)
 # ==============================================================================
-with tab_combined_screener:
+elif selected_tab == TAB_OPTIONS[3]:
     @st.fragment
     def render_combined_screener_tab():
-        st.subheader("⚡📈 टॅब ३: एकत्रित FnO + Nifty 500 Screener (Intraday Pre-Move + Swing Trade)")
+        st.subheader("⚡📈 टॅब ४: एकत्रित FnO + Nifty 500 Screener (Intraday Pre-Move + Swing Trade)")
         st.caption(
             "• **Intraday (सकाळी 9:45 पर्यंत):** आधीच मोठी मूव्ह झालेले स्टॉक्स वगळून, कालच्या क्लोजच्या तुलनात **<= 1% ओपन** होऊन "
             "Smart Money Concept (Liquidity Sweep, FVG, Order Block / VWAP Accumulation) नुसार मोठी मूव्ह देऊ शकणारे स्टॉक्स.  \n"
@@ -3407,10 +3429,10 @@ with tab_combined_screener:
 # ==============================================================================
 # TAB 4: NEXT-DAY HIGH-IMPACT STOCK NEWS (MON–SUN)
 # ==============================================================================
-with tab_news:
+elif selected_tab == TAB_OPTIONS[4]:
     @st.fragment
     def render_news_tab_fragment():
-        st.subheader("📰 टॅब ४: Next-Day High-Impact Stock News (पुढच्या दिवसावर सर्वाधिक परिणाम करणारे स्टॉक्स)")
+        st.subheader("📰 टॅब ५: Next-Day High-Impact Stock News (पुढच्या दिवसावर सर्वाधिक परिणाम करणारे स्टॉक्स)")
         st.markdown(
             "प्रत्येक दिवशी आलेल्या ताज्या बातम्यांचे (Order Win, Quarterly Results, USFDA/SEBI, Dividend/Buyback, Brokerage Upgrade/Downgrade) "
             "विश्लेषण करून **पुढच्या ट्रेडिंग दिवशी ज्या स्टॉक्सवर सर्वात जास्त परिणाम (Gap-Up / Gap-Down / High Volatility)** दिसू शकतो ते स्टॉक्स Impact Score नुसार रँक करून दाखवते."
@@ -3541,10 +3563,10 @@ with tab_news:
 # ==============================================================================
 # TAB 5: INTRADAY BACKTESTING (5D / 14D ROOT CAUSE) & NEXT-DAY WATCHLIST
 # ==============================================================================
-with tab_backtest:
+elif selected_tab == TAB_OPTIONS[1]:
     @st.fragment
     def render_backtesting_tab():
-        st.subheader("🔬 टॅब ५: Intraday मोमेंट बॅकटेस्टिंग (मागील ५ दिवस / २ आठवडे कारणे व उद्यासाठी स्टॉक्स)")
+        st.subheader("🔬 टॅब २: Intraday मोमेंट बॅकटेस्टिंग (मागील ५ दिवस / २ आठवडे कारणे व उद्यासाठी स्टॉक्स)")
         st.markdown(
             "आज (उदा. **16 डिसेंबर 2026**) इंट्राडे मध्ये मोठी **Bullish किंवा Bearish** मोमेंट केलेल्या टॉप ३ ते ४ स्टॉक्समध्ये "
             "**गेल्या ५ दिवसांत किंवा गेल्या २ आठवड्यांमध्ये (14 दिवस)** असे काय घडले (Smart Money Accumulation/Distribution, Liquidity Sweep, FVG, "
@@ -3730,15 +3752,34 @@ with tab_backtest:
                 "Candlestick Pattern किंवा Chart Pattern तयार झाले आहेत — जे उद्या Bullish किंवा Bearish मोमेंट देऊ शकतात:"
             )
 
-            # Prioritize stocks whose signature codes match today's winning movers
-            winning_codes = set()
+            # Prioritize stocks whose signature codes match today's winning movers & compute Match_%
+            winning_codes_bull = set()
+            winning_codes_bear = set()
             for mv in movers[:top_n_show]:
-                winning_codes.update(mv.get("Signature_Codes", []))
+                if mv.get("Bias") == "Bullish":
+                    winning_codes_bull.update(mv.get("Signature_Codes", []))
+                else:
+                    winning_codes_bear.update(mv.get("Signature_Codes", []))
 
             for tc in tomorrow_list:
-                overlap = len(set(tc.get("Signature_Codes", [])) & winning_codes)
+                tc_codes = set(tc.get("Signature_Codes", []))
+                is_bull_tc = tc["Expected_Move"].startswith("🟢")
+                ref_codes = winning_codes_bull if is_bull_tc else winning_codes_bear
+                if not ref_codes:
+                    ref_codes = winning_codes_bull | winning_codes_bear
+
+                overlap = len(tc_codes & ref_codes)
+                if ref_codes:
+                    code_match_ratio = overlap / max(len(ref_codes), 1)
+                    score_strength_pct = min(tc["Setup_Score"] / 85.0, 1.0)
+                    match_pct = round(min(99.0, max(25.0, (code_match_ratio * 65.0) + (score_strength_pct * 35.0))), 1)
+                else:
+                    match_pct = round(min(95.0, max(30.0, (tc["Setup_Score"] / 85.0) * 100.0)), 1)
+
+                tc["Match_%"] = f"{match_pct}%"
+                tc["_match_num"] = match_pct
                 tc["Matched_With_Today_Movers"] = f"🔥 {overlap} समान पॅटर्न" if overlap > 0 else "📌 सक्रिय सेटअप"
-                tc["_sort_key"] = (overlap * 25.0) + tc["Setup_Score"]
+                tc["_sort_key"] = (match_pct * 10.0) + tc["Setup_Score"]
 
             tomorrow_list.sort(key=lambda x: x["_sort_key"], reverse=True)
 
@@ -3751,7 +3792,7 @@ with tab_backtest:
                     st.markdown(f"#### 🟢 उद्यासाठी Bullish Watchlist ({len(bull_tmrw)} स्टॉक्स)")
                     if bull_tmrw:
                         df_tb = pd.DataFrame(bull_tmrw[:15])[[
-                            "Stock", "Group", "LTP", "Today_Chg_%", "Vol_x",
+                            "Stock", "Group", "Match_%", "LTP", "Today_Chg_%", "Vol_x",
                             "Matched_With_Today_Movers", "Active_Patterns_&_SMC", "Chart"
                         ]]
                         st.dataframe(
@@ -3767,7 +3808,7 @@ with tab_backtest:
                     st.markdown(f"#### 🔴 उद्यासाठी Bearish Watchlist ({len(bear_tmrw)} स्टॉक्स)")
                     if bear_tmrw:
                         df_ts = pd.DataFrame(bear_tmrw[:15])[[
-                            "Stock", "Group", "LTP", "Today_Chg_%", "Vol_x",
+                            "Stock", "Group", "Match_%", "LTP", "Today_Chg_%", "Vol_x",
                             "Matched_With_Today_Movers", "Active_Patterns_&_SMC", "Chart"
                         ]]
                         st.dataframe(
