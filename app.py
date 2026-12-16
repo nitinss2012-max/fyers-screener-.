@@ -13,9 +13,10 @@ import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
-st.set_page_config(page_title="Bharat Market", page_icon="📊", layout="wide")
+st.set_page_config(page_title="भारत मार्केट", page_icon="📊", layout="wide")
 
 # Disable Streamlit's built-in screen dimming/fading during script or fragment execution
+# & Style st.tabs so all 5 tabs appear stacked vertically one below another cleanly
 st.markdown(
     """
     <style>
@@ -27,12 +28,56 @@ st.markdown(
         filter: none !important;
         transition: none !important;
     }
+
+    /* Compact Marathi Title */
+    .bharat-market-title {
+        font-size: 1.15rem !important;
+        font-weight: 700 !important;
+        margin: 0 0 0.45rem 0 !important;
+        padding: 0 !important;
+        line-height: 1.3 !important;
+    }
+
+    /* Stack the 5 main navigation tabs vertically (one below another) */
+    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] {
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: stretch !important;
+        gap: 6px !important;
+        border-bottom: none !important;
+        margin-bottom: 10px !important;
+    }
+
+    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] button[data-baseweb="tab"] {
+        width: 100% !important;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        padding: 9px 14px !important;
+        border-radius: 8px !important;
+        border: 1px solid rgba(128, 128, 128, 0.28) !important;
+        background-color: rgba(128, 128, 128, 0.06) !important;
+        font-size: 0.94rem !important;
+        font-weight: 600 !important;
+        white-space: normal !important;
+        height: auto !important;
+        min-height: 40px !important;
+    }
+
+    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] button[data-baseweb="tab"][aria-selected="true"] {
+        border-color: #ff4b4b !important;
+        background-color: rgba(255, 75, 75, 0.12) !important;
+    }
+
+    /* Hide default horizontal sliding highlight bar */
+    div[data-testid="stTabs"] > div[data-baseweb="tab-list"] div[data-baseweb="tab-highlight"] {
+        display: none !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.subheader("📊 Bharat Market")
+st.markdown('<div class="bharat-market-title">📊 भारत मार्केट</div>', unsafe_allow_html=True)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
@@ -2651,8 +2696,8 @@ with st.expander("📲 Background Mobile & Telegram Notification Settings (स�
             st.rerun()
     with col_n_btn2:
         if st.button("🔔 Test Notification पाठवा"):
-            ok_tg, msg_tg = send_telegram_alert(tg_token_in, tg_chat_in, "🔔 <b>Bharat Market</b>: Telegram Background Alert Test यशस्वी!")
-            ok_pu, msg_pu = send_mobile_push_alert(ntfy_topic_in, "Bharat Market Alert", "मोबाईल नोटिफिकेशन विंडो टेस्ट यशस्वी!")
+            ok_tg, msg_tg = send_telegram_alert(tg_token_in, tg_chat_in, "🔔 <b>भारत मार्केट</b>: Telegram Background Alert Test यशस्वी!")
+            ok_pu, msg_pu = send_mobile_push_alert(ntfy_topic_in, "भारत मार्केट अलर्ट", "मोबाईल नोटिफिकेशन विंडो टेस्ट यशस्वी!")
             st.info(f"Telegram: {'✅ ' + msg_tg if ok_tg else '⚠️ ' + msg_tg} | Mobile Push: {'✅ ' + msg_pu if ok_pu else '⚠️ ' + msg_pu}")
 
 
