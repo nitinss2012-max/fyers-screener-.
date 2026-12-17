@@ -663,6 +663,160 @@ def detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=None):
     if total_range <= 0:
         return None, None
 
+
+def compute_next_sr_levels(df_daily, ltp):
+    """Computes nearest Support below LTP and nearest Resistance above LTP from daily Pivot/R1/R2/S1/S2 and PDH/PDL."""
+    if df_daily is None or df_daily.empty or len(df_daily) < 2 or ltp <= 0:
+        return None, None
+    prev = df_daily.iloc[-2]
+    yh, yl, yc = float(prev["high"]), float(prev["low"]), float(prev["close"])
+    pp = (yh + yl + yc) / 3.0
+    r1 = 2 * pp - yl
+    s1 = 2 * pp - yh
+    r2 = pp + (yh - yl)
+    s2 = pp - (yh - yl)
+    r3 = yh + 2 * (pp - yl)
+    s3 = yl - 2 * (yh - pp)
+
+    recent_high = float(df_daily["high"].iloc[-6:-1].max()) if len(df_daily) >= 6 else yh
+    recent_low = float(df_daily["low"].iloc[-6:-1].min()) if len(df_daily) >= 6 else yl
+
+    candidates = [yh, yl, yc, pp, r1, r2, r3, s1, s2, s3, recent_high, recent_low]
+    supports_below = sorted({round(v, 2) for v in candidates if 0 < v < ltp * 0.998}, reverse=True)
+    res_above = sorted({round(v, 2) for v in candidates if v > ltp * 1.002})
+
+    next_sup = supports_below[0] if supports_below else round(ltp * 0.985, 2)
+    next_res = res_above[0] if res_above else round(ltp * 1.015, 2)
+    return next_sup, next_res
+
+
+def detect_sr_candlestick_pattern_with_accuracy(
+    df_daily,
+    df_intraday=None,
+    timeframe_label="1D",
+    tol_pct=0.8,
+    min_accuracy_pct=60.0,
+):
+    """
+    Detects Bullish/Bearish Candlestick patterns strictly at Support or Resistance.
+    Filters out false patterns using volume, body/wick ratio, and close-position checks.
+    Computes an Accuracy / Reliability % score for each pattern.
+    Strictly separates timeframe: pass df_intraday=None for 1D Swing Trade.
+    """
+    df_src = df_intraday if (timeframe_label == "5m" and df_intraday is not None and not df_intraday.empty) else df_daily
+    if df_src is None or df_src.empty or len(df_src) < 12:
+        return None
+    if df_daily is None or df_daily.empty or len(df_daily) < 5:
+        return None
+
+    c_prev = df_src.iloc[-2]
+    c_cur = df_src.iloc[-1]
+    ltp = float(c_cur["close"])
+    cur_open = float(c_cur["open"])
+    cur_high = float(c_cur["high"])
+    cur_low = float(c_cur["low"])
+    cur_vol = float(c_cur["volume"])
+
+    total_range = cur_high - cur_low
+    if total_range <= 0 or ltp <= 0:
+        return None
+
+    # Average range & volume for false-pattern filtering
+    recent_slice = df_src.iloc[-11:-1]
+    avg_range = float((recent_slice["high"] - recent_slice["low"]).mean())
+    avg_vol = float(recent_slice["volume"].mean())
+    vol_ratio = round(cur_vol / avg_vol, 2) if avg_vol > 0 else 1.0
+
+    # Strict false pattern filter: reject tiny doji/low-volatility noise bars
+    if avg_range > 0 and total_range < avg_range * 0.75:
+        return None
+
+    pat_bias, pat_name = detect_candle_pattern_on_bar(c_prev, c_cur, avg_range=avg_range)
+    if not pat_bias or not pat_name:
+        return None
+
+    # Compute Support & Resistance levels from Daily OHLC + Pivots
+    prev_d = df_daily.iloc[-2]
+    yh, yl, yc = float(prev_d["high"]), float(prev_d["low"]), float(prev_d["close"])
+    pp = (yh + yl + yc) / 3.0
+    r1, s1 = 2 * pp - yl, 2 * pp - yh
+    r2, s2 = pp + (yh - yl), pp - (yh - yl)
+
+    sr_levels = [
+        ("PDH", yh, "Resistance"),
+        ("PDL", yl, "Support"),
+        ("Pivot PP", pp, "Both"),
+        ("R1", r1, "Resistance"),
+        ("S1", s1, "Support"),
+        ("R2", r2, "Resistance"),
+        ("S2", s2, "Support"),
+    ]
+
+    matched_level = None
+    for lbl, lvl, kind in sr_levels:
+        if lvl <= 0:
+            continue
+        tol_pts = lvl * (tol_pct / 100.0)
+        if pat_bias == "Bullish" and kind in ("Support", "Both") and abs(cur_low - lvl) <= tol_pts and ltp >= lvl * 0.996:
+            matched_level = (lbl, round(lvl, 2), "Support")
+            break
+        if pat_bias == "Bearish" and kind in ("Resistance", "Both") and abs(cur_high - lvl) <= tol_pts and ltp <= lvl * 1.004:
+            matched_level = (lbl, round(lvl, 2), "Resistance")
+            break
+
+    if not matched_level:
+        return None
+
+    # Calculate Pattern Accuracy % (False-pattern weighted scoring)
+    body = abs(ltp - cur_open)
+    body_ratio = body / total_range
+    close_pos = (ltp - cur_low) / total_range
+    dir_close_ok = close_pos >= 0.72 if pat_bias == "Bullish" else close_pos <= 0.28
+
+    # Reject weak counter-direction closes (false patterns)
+    if not dir_close_ok:
+        return None
+
+    score = 45.0
+    if "Engulfing" in pat_name or "Marubozu" in pat_name:
+        score += 18.0
+    else:
+        score += 12.0
+
+    if vol_ratio >= 1.5:
+        score += 20.0
+    elif vol_ratio >= 1.15:
+        score += 12.0
+    else:
+        # Low volume patterns are prone to being false
+        score -= 10.0
+
+    if body_ratio >= 0.55:
+        score += 10.0
+    if (pat_bias == "Bullish" and close_pos >= 0.80) or (pat_bias == "Bearish" and close_pos <= 0.20):
+        score += 7.0
+
+    accuracy_pct = round(min(96.0, max(0.0, score)), 1)
+    if accuracy_pct < min_accuracy_pct:
+        return None
+
+    next_sup, next_res = compute_next_sr_levels(df_daily, ltp)
+    bar_time = c_cur["datetime"].strftime("%d-%b %H:%M") if timeframe_label == "5m" else c_cur["datetime"].strftime("%d-%b-%Y")
+
+    return {
+        "Timeframe": timeframe_label,
+        "Signal": "🟢 Bullish" if pat_bias == "Bullish" else "🔴 Bearish",
+        "Bias": pat_bias,
+        "Pattern": pat_name,
+        "Accuracy_%": accuracy_pct,
+        "At_Level": f"{matched_level[0]} ({matched_level[1]}) [{matched_level[2]}]",
+        "LTP": round(ltp, 2),
+        "Next_Support": next_sup,
+        "Next_Resistance": next_res,
+        "Vol_x": vol_ratio,
+        "Time": bar_time,
+    }
+
     if avg_range is not None and avg_range > 0 and total_range < avg_range * 0.75:
         return None, None
 
@@ -1783,7 +1937,6 @@ def run_index_background_alerts(fyers, tg_token, tg_chat_id, ntfy_topic, state, 
     indices_config = [
         ("NIFTY 50", "NSE:NIFTY50-INDEX", 100),
         ("BANKNIFTY", "NSE:NIFTYBANK-INDEX", 500),
-        ("SENSEX", "BSE:SENSEX-INDEX", 500),
     ]
     cnt = 0
     for label, sym, r_step in indices_config:
@@ -2091,9 +2244,9 @@ def _server_background_worker(universe_snapshot):
             pass
 
         now_sec = datetime.now(IST)
-        sleep_secs = 300 - ((now_sec.minute % 5) * 60 + now_sec.second) + 5
+        sleep_secs = 900 - ((now_sec.minute % 15) * 60 + now_sec.second) + 5
         if sleep_secs < 15:
-            sleep_secs += 300
+            sleep_secs += 900
         time.sleep(sleep_secs)
 
 
@@ -3074,7 +3227,7 @@ st.caption(
 )
 
 TAB_OPTIONS = [
-    "1️⃣ Nifty, BankNifty & Sensex (OI + Level & Pattern Alerts)",
+    "1️⃣ Nifty & BankNifty (15m OI + Level & Pattern Alerts)",
     "2️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D Root Cause)",
     "3️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)",
     "4️⃣ Combined FnO + Nifty 500 Screener (Intraday SMC + Swing Trade)",
@@ -3093,7 +3246,7 @@ selected_tab = st.radio(
 # TAB 1: NIFTY, BANKNIFTY, SENSEX - OI S&R + PREV DAY OHLC / MAJOR LEVEL ALERTS
 # ==============================================================================
 if selected_tab == TAB_OPTIONS[0]:
-    st.subheader("📈 Nifty 50, BankNifty & Sensex — OI Support/Resistance व Level Breakout/Pattern Alerts")
+    st.subheader("📈 Nifty 50 & BankNifty — 15 मिनिट OI Support/Resistance व Level Breakout/Pattern Alerts")
     st.caption(
         "फक्त पूर्ण बंद झालेल्या (Closed) 5m कॅन्डलवर मागील दिवसांचे OHLC व Major Levels (Pivot, R1/S1, OI S&R, Round Levels) "
         "तपासले जातात."
@@ -3101,7 +3254,7 @@ if selected_tab == TAB_OPTIONS[0]:
 
     col_oi1, col_oi2, col_oi3 = st.columns([2, 1, 1])
     with col_oi1:
-        auto_refresh_15m = st.toggle("🔄 दर ५ मिनिटांनी इंडेक्स लेव्हल व पॅटर्न ऑटो-स्कॅन सुरू ठेवा", value=False)
+        auto_refresh_15m = st.toggle("🔄 दर १५ मिनिटांनी इंडेक्स लेव्हल व पॅटर्न ऑटो-स्कॅन सुरू ठेवा", value=False)
     with col_oi2:
         strike_depth = st.selectbox("Strikes Range (±)", [8, 10, 12, 15], index=2)
     with col_oi3:
@@ -3115,7 +3268,7 @@ if selected_tab == TAB_OPTIONS[0]:
     with lvl_c3:
         send_idx_push = st.checkbox("📲 इंडेक्स लेव्हल/पॅटर्न अलर्ट Telegram + Mobile वर पाठवा", value=True)
 
-    @st.fragment(run_every=300 if auto_refresh_15m else None)
+    @st.fragment(run_every=900 if auto_refresh_15m else None)
     def render_indices_oi_dashboard():
         current_store = load_store()
         active_token = current_store.get("access_token", "").strip()
@@ -3135,10 +3288,9 @@ if selected_tab == TAB_OPTIONS[0]:
         indices_config = [
             ("NIFTY 50", "NSE:NIFTY50-INDEX", 100),
             ("BANKNIFTY", "NSE:NIFTYBANK-INDEX", 500),
-            ("SENSEX", "BSE:SENSEX-INDEX", 500),
         ]
 
-        cols = st.columns(3)
+        cols = st.columns(2)
         detailed_tables = {}
         all_index_events = []
 
@@ -3203,7 +3355,7 @@ if selected_tab == TAB_OPTIONS[0]:
         save_alert_state(alert_st)
 
         st.divider()
-        st.subheader("🚨 Nifty, BankNifty & Sensex — Level Support / Breakout / Candlestick Pattern Alerts")
+        st.subheader("🚨 Nifty 50 & BankNifty — Level Support / Breakout / Candlestick Pattern Alerts")
         if idx_alerts_sent > 0:
             st.success(f"📲 {idx_alerts_sent} नवीन इंडेक्स लेव्हल/पॅटर्न अलर्ट Telegram व मोबाईल नोटिफिकेशनवर पाठवले आहेत!")
 
