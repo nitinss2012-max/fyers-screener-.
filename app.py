@@ -1676,6 +1676,224 @@ def evaluate_nifty500_stock(
     }
 
 
+
+# ==============================================================================
+# MULTI-TIMEFRAME (MTF) 20 SMA + CANDLESTICK PATTERN SCANNER (API-QUOTA SAFE)
+# ==============================================================================
+def compute_rvol_mtf(df: pd.DataFrame, lookback: int = 20) -> float:
+    if df is None or df.empty or "volume" not in df.columns or len(df) < lookback + 1:
+        return 1.0
+    avg_vol = float(df["volume"].iloc[-(lookback + 1):-1].mean())
+    curr_vol = float(df["volume"].iloc[-1])
+    if avg_vol <= 0:
+        return 1.0
+    return round(curr_vol / avg_vol, 2)
+
+
+def is_false_pattern_mtf(df: pd.DataFrame, lookback: int = 20):
+    """खोटे / कमकुवत कॅन्डल पॅटर्न फिल्टर करते."""
+    if df is None or df.empty or len(df) < lookback + 1:
+        return True, "Insufficient bars"
+
+    o = float(df["open"].iloc[-1])
+    h = float(df["high"].iloc[-1])
+    l = float(df["low"].iloc[-1])
+    c = float(df["close"].iloc[-1])
+
+    rng = max(h - l, 1e-9)
+    body = abs(c - o)
+    avg_rng = float((df["high"] - df["low"]).iloc[-(lookback + 1):-1].mean())
+
+    if avg_rng > 0 and rng < avg_rng * 0.45:
+        return True, "Tiny range / low participation"
+    if body / rng < 0.15:
+        return True, "Doji / indecisive body"
+    return False, "OK"
+
+
+def detect_candle_signal_mtf(df: pd.DataFrame, direction: str = "BULLISH"):
+    """20 SMA जवळ Engulfing किंवा Rejection Wick पॅटर्न तपासते."""
+    if df is None or df.empty or len(df) < 22:
+        return False, "No data"
+
+    sma20 = df["close"].rolling(20).mean()
+    o = float(df["open"].iloc[-1])
+    h = float(df["high"].iloc[-1])
+    l = float(df["low"].iloc[-1])
+    c = float(df["close"].iloc[-1])
+    po = float(df["open"].iloc[-2])
+    pc = float(df["close"].iloc[-2])
+    sma_last = float(sma20.iloc[-1])
+
+    body = abs(c - o)
+    lower_wick = min(o, c) - l
+    upper_wick = h - max(o, c)
+
+    if direction == "BULLISH":
+        near_sma = abs(l - sma_last) / max(sma_last, 1e-9) <= 0.015 or (pc <= sma_last and c >= sma_last)
+        engulfing = (c > o) and (pc < po) and (c >= po) and (o <= pc)
+        hammer = (c > o) and (lower_wick >= body * 1.6) and (upper_wick <= body * 0.6)
+        if near_sma and (engulfing or hammer):
+            return True, "Bullish Engulfing" if engulfing else "Hammer Rejection"
+        if c > sma_last:
+            return False, "Above 20 SMA (no pattern)"
+        return False, "Below 20 SMA"
+
+    near_sma = abs(h - sma_last) / max(sma_last, 1e-9) <= 0.015 or (pc >= sma_last and c <= sma_last)
+    engulfing = (c < o) and (pc > po) and (c <= po) and (o >= pc)
+    shooting_star = (c < o) and (upper_wick >= body * 1.6) and (lower_wick <= body * 0.6)
+    if near_sma and (engulfing or shooting_star):
+        return True, "Bearish Engulfing" if engulfing else "Shooting Star Rejection"
+    if c < sma_last:
+        return False, "Below 20 SMA (no pattern)"
+    return False, "Above 20 SMA"
+
+
+def score_mtf_setup(
+    df_1d: pd.DataFrame,
+    df_15m: pd.DataFrame = None,
+    df_5m: pd.DataFrame = None,
+    mode: str = "INTRADAY_FNO",
+    direction: str = "BULLISH",
+) -> dict:
+    """
+    mode:
+      - 'INTRADAY_FNO': 1D (35%) + 15m (35%) + 5m (30%)
+      - 'SWING_N500'  : 1D (60%) + 15m (40%)  # API कॉल्स वाचवण्यासाठी 5m वगळले
+    """
+    weights = (
+        {"1D": 35, "15m": 35, "5m": 30}
+        if mode == "INTRADAY_FNO"
+        else {"1D": 60, "15m": 40, "5m": 0}
+    )
+    frames = {"1D": df_1d, "15m": df_15m, "5m": df_5m}
+
+    total_score = 0.0
+    statuses = {}
+    reasons = []
+    blocked = False
+
+    for tf, w in weights.items():
+        if w == 0:
+            statuses[tf] = "SKIPPED"
+            continue
+        df = frames.get(tf)
+        bad, reason = is_false_pattern_mtf(df)
+        if bad and tf in ("5m" if mode == "INTRADAY_FNO" else "1D"):
+            blocked = True
+            reasons.append(f"{tf}: {reason}")
+
+        ok, label = detect_candle_signal_mtf(df, direction=direction)
+        statuses[tf] = label
+        if ok:
+            total_score += w
+            reasons.append(f"{tf} OK ({label})")
+        elif df is not None and not df.empty and len(df) >= 20:
+            sma20 = float(df["close"].rolling(20).mean().iloc[-1])
+            c_last = float(df["close"].iloc[-1])
+            trend_aligned = (c_last > sma20) if direction == "BULLISH" else (c_last < sma20)
+            if trend_aligned:
+                total_score += w * 0.55
+                reasons.append(f"{tf} Trend Only")
+
+    exec_df = df_5m if (mode == "INTRADAY_FNO" and df_5m is not None and not df_5m.empty) else df_1d
+    rvol_exec = compute_rvol_mtf(exec_df)
+    last_close = float(df_1d["close"].iloc[-1]) if df_1d is not None and not df_1d.empty else 0.0
+    sl_ref = 0.0
+    if exec_df is not None and not exec_df.empty:
+        sl_ref = float(exec_df["low"].iloc[-1]) if direction == "BULLISH" else float(exec_df["high"].iloc[-1])
+
+    verdict = "NO_TRADE" if blocked or total_score < 60 else ("A+ MTF" if total_score >= 80 else "WATCH")
+
+    return {
+        "Direction": direction,
+        "MTF_Score": round(total_score, 1),
+        "Verdict": verdict,
+        "1D": statuses.get("1D", "-"),
+        "15m": statuses.get("15m", "-"),
+        "5m": statuses.get("5m", "-"),
+        "RVOL": rvol_exec,
+        "LTP": round(last_close, 2),
+        "SL_Ref": round(sl_ref, 2),
+        "Notes": " | ".join(reasons[:4]),
+    }
+
+
+def _fyers_resolution_mtf(tf: str) -> str:
+    return {"5": "5", "15": "15", "D": "D", "1D": "D"}.get(str(tf), "15")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_fyers_history_mtf_df(
+    _fyers_client,
+    symbol: str,
+    resolution: str = "15",
+    lookback_days: int = 5,
+    range_tag: str = "",
+) -> pd.DataFrame:
+    """Fyers history() ला DataFrame मध्ये रूपांतरित करते (cache-safe)."""
+    res = _fyers_resolution_mtf(resolution)
+    return get_candles(_fyers_client, symbol, res, max(lookback_days, 2))
+
+
+def make_fyers_mtf_fetcher(fyers_client):
+    now_ist = datetime.now(IST)
+    bucket_5m = now_ist.strftime("%Y%m%d_%H") + f"_{now_ist.minute // 5}"
+    bucket_15m = now_ist.strftime("%Y%m%d_%H") + f"_{now_ist.minute // 15}"
+    bucket_1d = now_ist.strftime("%Y%m%d")
+
+    def _fetch(symbol: str, resolution: str, lookback_days: int) -> pd.DataFrame:
+        res = _fyers_resolution_mtf(resolution)
+        tag = bucket_1d if res == "D" else (bucket_15m if res == "15" else bucket_5m)
+        return fetch_fyers_history_mtf_df(fyers_client, symbol, res, lookback_days, tag)
+
+    return _fetch
+
+
+def run_tiered_mtf_scan(
+    symbols: list,
+    fetch_history_fn,
+    mode: str = "INTRADAY_FNO",
+    pre_filter_cap: int = 12,
+) -> pd.DataFrame:
+    """Fyers quota वाचवण्यासाठी आधी 1D वरून टॉप स्टॉक्स निवडतो, मगच intraday frames मागवतो."""
+    shortlist = []
+    for sym in symbols:
+        df_1d = fetch_history_fn(sym, "D", 60)
+        if df_1d is None or df_1d.empty or len(df_1d) < 22:
+            continue
+        sma20 = float(df_1d["close"].rolling(20).mean().iloc[-1])
+        c_last = float(df_1d["close"].iloc[-1])
+        c_prev = float(df_1d["close"].iloc[-2])
+        pct_move = abs(c_last - c_prev) / max(c_prev, 1e-9) * 100.0
+        dist_sma = abs(c_last - sma20) / max(sma20, 1e-9) * 100.0
+        shortlist.append((pct_move + (2.0 if dist_sma <= 1.5 else 0.0), sym, df_1d))
+
+    shortlist.sort(key=lambda x: x[0], reverse=True)
+    top_picks = shortlist[:pre_filter_cap]
+
+    rows = []
+    for _, sym, df_1d in top_picks:
+        df_15m = fetch_history_fn(sym, "15", 5)
+        df_5m = fetch_history_fn(sym, "5", 2) if mode == "INTRADAY_FNO" else None
+
+        sma20_1d = float(df_1d["close"].rolling(20).mean().iloc[-1])
+        direction = "BULLISH" if float(df_1d["close"].iloc[-1]) >= sma20_1d else "BEARISH"
+
+        res = score_mtf_setup(df_1d, df_15m, df_5m, mode=mode, direction=direction)
+        short_name = sym.replace("NSE:", "").replace("-EQ", "")
+        res["Symbol"] = short_name
+        res["Chart"] = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_name)}"
+        rows.append(res)
+
+    if not rows:
+        return pd.DataFrame()
+
+    out = pd.DataFrame(rows)
+    cols = ["Symbol", "Direction", "MTF_Score", "Verdict", "RVOL", "1D", "15m", "5m", "LTP", "SL_Ref", "Notes", "Chart"]
+    return out[cols].sort_values(by=["MTF_Score", "RVOL"], ascending=False).reset_index(drop=True)
+
+
 def detect_daily_candlestick(df_daily, min_vol_mult=1.3):
     if len(df_daily) < 22:
         return None, None, 0.0
@@ -3938,6 +4156,67 @@ elif selected_tab == TAB_OPTIONS[3]:
                     st.info("सध्या दिलेल्या निकषानुसार कोणताही स्टॉक सापडला नाही.")
 
     render_combined_screener_tab()
+
+    st.divider()
+    with st.expander("🧭 Multi-Timeframe (MTF) 20 SMA + Candlestick Scanner (API-Quota Safe)", expanded=True):
+        st.caption(
+            "सर्व स्टॉक्सवर एकाच वेळी 5m/15m कॉल्स न मारता प्रथम **1D वरून टॉप picks** निवडले जातात आणि नंतरच "
+            "**F&O Intraday (1D + 15m + 5m)** किंवा **Nifty 500 Swing (1D + 15m)** स्कोअरिंग केले जाते."
+        )
+        mtf_c1, mtf_c2 = st.columns(2)
+        with mtf_c1:
+            fno_mtf_cap = st.slider("F&O pre-filter cap (API safe)", 4, 20, 8, key="mtf_fno_cap")
+            run_fno_mtf = st.button("⚡ Scan F&O MTF (1D → 15m → 5m)", key="btn_fno_mtf", use_container_width=True)
+        with mtf_c2:
+            n500_mtf_cap = st.slider("Nifty 500 pre-filter cap (API safe)", 5, 30, 15, key="mtf_n500_cap")
+            run_n500_mtf = st.button("📈 Scan Nifty 500 Swing MTF (1D → 15m)", key="btn_n500_mtf", use_container_width=True)
+
+        if run_fno_mtf or run_n500_mtf:
+            cur_st_mtf = load_store()
+            tok_mtf = cur_st_mtf.get("access_token", "").strip()
+            cid_mtf = cur_st_mtf.get("client_id", "").strip()
+            if not tok_mtf or not cid_mtf:
+                st.warning("कृपया आधी वर जाऊन Fyers Access Token जनरेट करा.")
+            else:
+                fyers_mtf = fyersModel.FyersModel(client_id=cid_mtf, is_async=False, token=tok_mtf, log_path="")
+                fetcher_mtf = make_fyers_mtf_fetcher(fyers_mtf)
+                if run_fno_mtf:
+                    fno_syms = [it[0] for it in fno_list]
+                    with st.spinner("Scanning F&O 1D → 15m → 5m..."):
+                        df_mtf = run_tiered_mtf_scan(
+                            symbols=fno_syms,
+                            fetch_history_fn=fetcher_mtf,
+                            mode="INTRADAY_FNO",
+                            pre_filter_cap=fno_mtf_cap,
+                        )
+                    st.session_state["mtf_last_df"] = df_mtf
+                    st.session_state["mtf_last_label"] = "F&O Intraday MTF (1D + 15m + 5m)"
+                elif run_n500_mtf:
+                    n500_syms = [it[0] for it in n500_list]
+                    with st.spinner("Scanning Nifty 500 1D → 15m..."):
+                        df_mtf = run_tiered_mtf_scan(
+                            symbols=n500_syms,
+                            fetch_history_fn=fetcher_mtf,
+                            mode="SWING_N500",
+                            pre_filter_cap=n500_mtf_cap,
+                        )
+                    st.session_state["mtf_last_df"] = df_mtf
+                    st.session_state["mtf_last_label"] = "Nifty 500 Swing MTF (1D + 15m)"
+
+        if "mtf_last_df" in st.session_state:
+            df_show_mtf = st.session_state["mtf_last_df"]
+            lbl_show_mtf = st.session_state.get("mtf_last_label", "MTF Scan")
+            st.markdown(f"**{lbl_show_mtf}**")
+            if df_show_mtf is None or df_show_mtf.empty:
+                st.warning("कोणतेही MTF 20 SMA सेटअप्स सापडले नाहीत किंवा हिस्टरी डेटा रिकामा आला.")
+            else:
+                st.dataframe(
+                    df_show_mtf,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
 
 # ==============================================================================
 # TAB 4: NEXT-DAY HIGH-IMPACT STOCK NEWS (MON–SUN)
