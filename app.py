@@ -690,6 +690,165 @@ def compute_next_sr_levels(df_daily, ltp):
     return next_sup, next_res
 
 
+
+
+# ==============================================================================
+# BOTTOM ENTRY / SL / TARGETS + INVESTMENT SCREENER + CLEAN TELEGRAM FORMATTER
+# ==============================================================================
+def compute_bottom_entry_and_exit_levels(df_daily, ltp, bias="Bullish", atr_mult_sl=1.0):
+    """
+    बॉटम एंट्री झोन, SL (Invalidation) आणि वरचे Exit Targets (T1, T2) मोजते.
+    """
+    if ltp is None or ltp <= 0:
+        return None
+
+    next_sup, next_res = compute_next_sr_levels(df_daily, ltp)
+    atr_val = max(ltp * 0.012, 1.0)
+    if df_daily is not None and not df_daily.empty and len(df_daily) >= 15:
+        tr = pd.concat([
+            df_daily["high"] - df_daily["low"],
+            (df_daily["high"] - df_daily["close"].shift(1)).abs(),
+            (df_daily["low"] - df_daily["close"].shift(1)).abs(),
+        ], axis=1).max(axis=1)
+        atr_calc = float(tr.tail(14).mean())
+        if atr_calc > 0:
+            atr_val = atr_calc
+
+    if bias == "Bullish":
+        entry_low = round(min(ltp, next_sup if next_sup else ltp * 0.992), 2)
+        entry_high = round(ltp, 2)
+        sl = round(min(entry_low - atr_val * atr_mult_sl, ltp * 0.985), 2)
+        risk = max(ltp - sl, ltp * 0.005)
+        t1 = round(max(next_res if next_res and next_res > ltp else ltp + risk * 1.5, ltp + risk * 1.2), 2)
+        t2 = round(max(t1 + risk * 1.0, ltp + risk * 2.5), 2)
+        rr = round((t1 - ltp) / risk, 2)
+        return {
+            "Entry_Zone": f"₹{entry_low}–₹{entry_high}",
+            "SL": sl,
+            "Target_1": t1,
+            "Target_2": t2,
+            "RR_T1": rr,
+        }
+    else:
+        entry_low = round(ltp, 2)
+        entry_high = round(max(ltp, next_res if next_res else ltp * 1.008), 2)
+        sl = round(max(entry_high + atr_val * atr_mult_sl, ltp * 1.015), 2)
+        risk = max(sl - ltp, ltp * 0.005)
+        t1 = round(min(next_sup if next_sup and next_sup < ltp else ltp - risk * 1.5, ltp - risk * 1.2), 2)
+        t2 = round(min(t1 - risk * 1.0, ltp - risk * 2.5), 2)
+        rr = round((ltp - t1) / risk, 2)
+        return {
+            "Entry_Zone": f"₹{entry_low}–₹{entry_high}",
+            "SL": sl,
+            "Target_1": t1,
+            "Target_2": t2,
+            "RR_T1": rr,
+        }
+
+
+def format_clean_telegram_alert(
+    mode_tag,
+    signal_emoji,
+    stock_name,
+    ltp,
+    entry_zone=None,
+    sl=None,
+    t1=None,
+    t2=None,
+    rr=None,
+    vol_x=None,
+    setup_short="",
+    tv_link="",
+    sector="",
+    time_str="",
+):
+    """
+    सुटसुटीत, स्वच्छ आणि मोबाईलवर एका नजरेत वाचता येईल असा Telegram अलर्ट तयार करते.
+    """
+    sec_txt = f" ({sector})" if sector else ""
+    t_txt = f" | ⏰ {time_str}" if time_str else ""
+    lines = [
+        f"<b>{signal_emoji} {mode_tag} | {stock_name}</b>{sec_txt}",
+        f"💰 LTP: <b>₹{ltp}</b>{t_txt}",
+    ]
+    if entry_zone:
+        lines.append(f"🎯 Entry: <b>{entry_zone}</b>")
+    if sl is not None:
+        lines.append(f"🛑 SL: <b>₹{sl}</b>")
+    if t1 is not None and t2 is not None:
+        rr_txt = f" (RR 1:{rr})" if rr else ""
+        lines.append(f"🏁 T1: <b>₹{t1}</b>  |  T2: <b>₹{t2}</b>{rr_txt}")
+    if vol_x is not None:
+        lines.append(f"📊 Vol: <b>{vol_x}x</b>")
+    if setup_short:
+        lines.append(f"📌 {setup_short}")
+    if tv_link:
+        lines.append(f"🔗 <a href='{tv_link}'>Open Chart</a>")
+    return "\n".join(lines)
+
+
+def evaluate_investment_bullish_candidate(symbol, df_daily, min_price=50.0, min_turnover=5_00_00_000):
+    """
+    पुढील काही दिवसांत चांगले Bullish होऊ शकणारे Investment/Positional स्टॉक्स शोधते.
+    """
+    if df_daily is None or df_daily.empty or len(df_daily) < 60:
+        return None
+
+    df = df_daily.copy()
+    df["EMA_20"] = df["close"].ewm(span=20, adjust=False).mean()
+    df["EMA_50"] = df["close"].ewm(span=50, adjust=False).mean()
+    df["EMA_200"] = df["close"].ewm(span=200, adjust=False).mean()
+    df["VOL_SMA_20"] = df["volume"].rolling(20).mean()
+    df["RSI_14"] = compute_rsi(df["close"], 14)
+
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    ltp = float(last["close"])
+    vol = float(last["volume"])
+    turnover = ltp * vol
+    if ltp < min_price or turnover < min_turnover:
+        return None
+
+    ema20 = float(last["EMA_20"])
+    ema50 = float(last["EMA_50"])
+    ema200 = float(last["EMA_200"]) if len(df) >= 200 else ema50
+    rsi = float(last["RSI_14"])
+    vol_sma = float(last["VOL_SMA_20"]) if pd.notna(last["VOL_SMA_20"]) and last["VOL_SMA_20"] > 0 else 1.0
+    vol_x = round(vol / vol_sma, 2)
+
+    hi_10 = float(df["high"].iloc[-11:-1].max())
+    lo_10 = float(df["low"].iloc[-11:-1].min())
+    base_pct = ((hi_10 - lo_10) / max(lo_10, 1.0)) * 100.0
+
+    trend_ok = (ltp >= ema20 * 0.985) and (ema20 >= ema50 * 0.98) and (ltp >= ema200 * 0.95)
+    rsi_ok = 45.0 <= rsi <= 70.0
+    near_breakout = (ltp >= hi_10 * 0.975) or (abs(ltp - ema20) / max(ema20, 1.0) <= 0.025)
+    acc_ok = (vol_x >= 1.1) and (base_pct <= 14.0) and (float(last["close"]) >= float(prev["close"]) * 0.99)
+
+    if not (trend_ok and rsi_ok and near_breakout and acc_ok):
+        return None
+
+    score = round(min(99.0, 40.0 + vol_x * 14.0 + (15.0 if ltp >= hi_10 * 0.99 else 8.0) + (12.0 if rsi >= 55 else 6.0)), 1)
+    levels = compute_bottom_entry_and_exit_levels(df, ltp, bias="Bullish", atr_mult_sl=1.2) or {}
+    short_sym = symbol.replace("NSE:", "").replace("-EQ", "")
+
+    return {
+        "Conviction_Score": score,
+        "Stock": short_sym,
+        "LTP": round(ltp, 2),
+        "Entry_Zone": levels.get("Entry_Zone", "-"),
+        "SL": levels.get("SL", "-"),
+        "Target_1": levels.get("Target_1", "-"),
+        "Target_2": levels.get("Target_2", "-"),
+        "RR_T1": levels.get("RR_T1", "-"),
+        "RSI_1D": round(rsi, 1),
+        "Vol_x": vol_x,
+        "Base_10D_%": round(base_pct, 1),
+        "Setup": "EMA Alignment + Base Squeeze + Accumulation",
+        "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(short_sym)}",
+    }
+
+
 def detect_sr_candlestick_pattern_with_accuracy(
     df_daily,
     df_intraday=None,
@@ -2268,12 +2427,22 @@ def run_background_alert_cycle(
                 if smc_hit:
                     s_bias = "Bullish" if smc_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{s_bias}|SMC_Intraday"
-                    tg_text = (
-                        f"<b>⚡ [INTRADAY - 9:45 Window] {smc_hit['Signal']}: {short_name}</b> ({sector})\n"
-                        f"Type: <b>Intraday</b> | Open Gap: {smc_hit['Open_Gap_%']:+}% | Now: {smc_hit['Now_Chg_%']:+}%\n"
-                        f"LTP: <b>₹{smc_hit['LTP']}</b> | VWAP: ₹{smc_hit['VWAP']} | Time: {smc_hit['Time']}\n"
-                        f"Setup: {smc_hit['Setup']}\n"
-                        f"<a href='{tv_link}'>Open Chart</a>"
+                    lvl_smc = compute_bottom_entry_and_exit_levels(df_d, float(smc_hit["LTP"]), bias=s_bias, atr_mult_sl=0.65) or {}
+                    tg_text = format_clean_telegram_alert(
+                        mode_tag="INTRADAY (SMC)",
+                        signal_emoji="🟢" if s_bias == "Bullish" else "🔴",
+                        stock_name=short_name,
+                        ltp=smc_hit["LTP"],
+                        entry_zone=lvl_smc.get("Entry_Zone"),
+                        sl=lvl_smc.get("SL"),
+                        t1=lvl_smc.get("Target_1"),
+                        t2=lvl_smc.get("Target_2"),
+                        rr=lvl_smc.get("RR_T1"),
+                        vol_x=smc_hit.get("5m_Vol_x"),
+                        setup_short="Bottom Tight Base + VWAP",
+                        tv_link=tv_link,
+                        sector=sector,
+                        time_str=smc_hit.get("Time", ""),
                     )
                     push_title = f"[INTRADAY] {smc_hit['Signal']}: {short_name} ₹{smc_hit['LTP']}"
                     push_body = f"{smc_hit['Setup']} ({smc_hit['Time']})"
@@ -2304,11 +2473,22 @@ def run_background_alert_cycle(
                 if pre_hit:
                     p_bias = "Bullish" if pre_hit["Signal"].startswith("🟢") else "Bearish"
                     dedup_key = f"{short_name}|{p_bias}|PreMom|{pre_hit['Time']}"
-                    tg_text = (
-                        f"<b>⚡ [INTRADAY] {pre_hit['Signal']}: {short_name}</b> ({sector})\n"
-                        f"Type: <b>Intraday</b> | LTP: <b>₹{pre_hit['LTP']}</b> | VWAP: ₹{pre_hit['VWAP']} | Time: {pre_hit['Time']}\n"
-                        f"Setup: {pre_hit['Setup']}\n"
-                        f"<a href='{tv_link}'>Open Chart</a>"
+                    lvl_pre = compute_bottom_entry_and_exit_levels(df_d, float(pre_hit["LTP"]), bias=p_bias, atr_mult_sl=0.65) or {}
+                    tg_text = format_clean_telegram_alert(
+                        mode_tag="INTRADAY (PRE-MOVE)",
+                        signal_emoji="🟢" if p_bias == "Bullish" else "🔴",
+                        stock_name=short_name,
+                        ltp=pre_hit["LTP"],
+                        entry_zone=lvl_pre.get("Entry_Zone"),
+                        sl=lvl_pre.get("SL"),
+                        t1=lvl_pre.get("Target_1"),
+                        t2=lvl_pre.get("Target_2"),
+                        rr=lvl_pre.get("RR_T1"),
+                        vol_x=pre_hit.get("5m_Vol_x"),
+                        setup_short="Above VWAP & 9/20 EMA",
+                        tv_link=tv_link,
+                        sector=sector,
+                        time_str=pre_hit.get("Time", ""),
                     )
                     push_title = f"[INTRADAY] {pre_hit['Signal']}: {short_name} ₹{pre_hit['LTP']}"
                     push_body = f"{pre_hit['Setup']} ({pre_hit['Time']})"
@@ -3446,10 +3626,11 @@ st.caption(
 
 TAB_OPTIONS = [
     "1️⃣ Nifty & BankNifty (15m OI + Level & Pattern Alerts)",
-    "2️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D Root Cause)",
-    "3️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors & Stocks)",
-    "4️⃣ Combined FnO + Nifty 500 Screener (Intraday SMC + Swing Trade)",
-    "5️⃣ Next-Day High-Impact Stock News (Mon–Sun)",
+    "2️⃣ Intraday Screener (Bottom Entry + SL/Target)",
+    "3️⃣ Investment Screener (Multi-Day Bullish Stocks)",
+    "4️⃣ Intraday Backtesting & Next-Day Watchlist (5D / 14D)",
+    "5️⃣ Sectorial Institutional Flow (Post-15m Strong Sectors)",
+    "6️⃣ Next-Day High-Impact Stock News (Mon–Sun)",
 ]
 
 selected_tab = st.radio(
@@ -3597,7 +3778,7 @@ if selected_tab == TAB_OPTIONS[0]:
 # ==============================================================================
 # TAB 2: SECTORIAL INSTITUTIONAL FLOW (POST-15M STRONG SECTORS & STOCKS)
 # ==============================================================================
-elif selected_tab == TAB_OPTIONS[2]:
+elif selected_tab == TAB_OPTIONS[4]:
     st.subheader("🏦 टॅब ३: Sectorial Institutional Money Flow (पहिल्या १५ मिनिटांनंतरचे Strong Sectors व Stocks)")
     st.caption(
         "दररोज सकाळी ९:१५ ते ९:३० (पहिल्या १५ मिनिटांनंतर) ज्या सेक्टरियल इंडेक्समध्ये मोठे गुंतवणूकदार (Institutional Investors) "
@@ -3713,7 +3894,7 @@ elif selected_tab == TAB_OPTIONS[2]:
 # ==============================================================================
 # TAB 3: COMBINED FnO + NIFTY 500 SCREENER (ISOLATED FRAGMENT - ZERO DIMMING)
 # ==============================================================================
-elif selected_tab == TAB_OPTIONS[3]:
+elif selected_tab == TAB_OPTIONS[1]:
     @st.fragment
     def render_combined_screener_tab():
         st.subheader("⚡📈 टॅब ४: एकत्रित FnO + Nifty 500 Screener (Intraday Pre-Move + Swing Trade)")
@@ -4221,7 +4402,106 @@ elif selected_tab == TAB_OPTIONS[3]:
 # ==============================================================================
 # TAB 4: NEXT-DAY HIGH-IMPACT STOCK NEWS (MON–SUN)
 # ==============================================================================
-elif selected_tab == TAB_OPTIONS[4]:
+
+# ==============================================================================
+# TAB 3: INVESTMENT SCREENER (MULTI-DAY BULLISH ACCUMULATION & BREAKOUTS)
+# ==============================================================================
+elif selected_tab == TAB_OPTIONS[2]:
+    @st.fragment
+    def render_investment_screener_tab():
+        st.subheader("📈 टॅब ३: Investment Screener (पुढील काही दिवसांसाठी Bullish स्टॉक्स)")
+        st.caption(
+            "हा टॅब पूर्णपणे **Intraday पासून वेगळा** आहे. इथे Daily (1D) वर 20/50/200 EMA अलाइनमेंट, "
+            "Base Squeeze, Volume Accumulation आणि Entry Zone / SL / Target 1 / Target 2 असलेले स्टॉक्स शोधले जातात."
+        )
+        inv_c1, inv_c2, inv_c3 = st.columns(3)
+        with inv_c1:
+            inv_min_price = st.number_input("Min Price (₹)", min_value=10.0, value=50.0, step=10.0, key="inv_min_p")
+        with inv_c2:
+            inv_min_turn = st.number_input("Min Turnover (₹ Cr)", min_value=1.0, value=5.0, step=1.0, key="inv_min_turn")
+        with inv_c3:
+            inv_max_stocks = st.slider("किती स्टॉक्स स्कॅन करायचे?", 50, len(merged_unique_list), min(200, len(merged_unique_list)), 25, key="inv_cap")
+
+        inv_tg_notify = st.checkbox("📲 नवीन Investment स्टॉक्स Telegram वर सुटसुटीत फॉरमॅटमध्ये पाठवा", value=False, key="inv_tg")
+
+        if st.button("🚀 Investment Bullish स्टॉक्स स्कॅन करा", type="primary", use_container_width=True, key="btn_inv_scan"):
+            cur_st_inv = load_store()
+            tok_inv = cur_st_inv.get("access_token", "").strip()
+            cid_inv = cur_st_inv.get("client_id", "").strip()
+            if not tok_inv or not cid_inv:
+                st.warning("कृपया आधी वर जाऊन Fyers Access Token जनरेट करा.")
+            else:
+                fyers_inv = fyersModel.FyersModel(client_id=cid_inv, is_async=False, token=tok_inv, log_path="")
+                inv_rows = []
+                pbar = st.progress(0)
+                stxt = st.empty()
+                scan_pool = merged_unique_list[:inv_max_stocks]
+                for i_u, it in enumerate(scan_pool, 1):
+                    f_sym, sname, sec, src_tag = it[0], it[1], it[2], it[3]
+                    if i_u % 10 == 0 or i_u == len(scan_pool):
+                        pbar.progress(i_u / len(scan_pool))
+                        stxt.caption(f"Investment स्कॅन: {i_u}/{len(scan_pool)} ({sname})")
+                    try:
+                        df_d = get_candles(fyers_inv, f_sym, "D", 260)
+                        cand = evaluate_investment_bullish_candidate(
+                            symbol=f_sym,
+                            df_daily=df_d,
+                            min_price=inv_min_price,
+                            min_turnover=inv_min_turn * 1_00_00_000,
+                        )
+                        if cand:
+                            cand["Sector"] = sec
+                            cand["Group"] = src_tag
+                            inv_rows.append(cand)
+                            if inv_tg_notify:
+                                msg_tg = format_clean_telegram_alert(
+                                    mode_tag="INVESTMENT",
+                                    signal_emoji="🟢",
+                                    stock_name=sname,
+                                    ltp=cand["LTP"],
+                                    entry_zone=cand["Entry_Zone"],
+                                    sl=cand["SL"],
+                                    t1=cand["Target_1"],
+                                    t2=cand["Target_2"],
+                                    rr=cand["RR_T1"],
+                                    vol_x=cand["Vol_x"],
+                                    setup_short=cand["Setup"],
+                                    tv_link=cand["Chart"],
+                                    sector=sec,
+                                )
+                                send_telegram_alert(
+                                    cur_st_inv.get("telegram_bot_token", ""),
+                                    cur_st_inv.get("telegram_chat_id", ""),
+                                    msg_tg,
+                                )
+                    except Exception:
+                        pass
+                pbar.empty()
+                stxt.empty()
+                inv_rows.sort(key=lambda x: x["Conviction_Score"], reverse=True)
+                st.session_state["investment_results"] = inv_rows
+
+        inv_res = st.session_state.get("investment_results")
+        if inv_res is not None:
+            if inv_res:
+                st.success(f"🎯 Investment साठी योग्य {len(inv_res)} Bullish स्टॉक्स सापडले!")
+                df_inv = pd.DataFrame(inv_res)[[
+                    "Conviction_Score", "Stock", "Sector", "LTP", "Entry_Zone", "SL",
+                    "Target_1", "Target_2", "RR_T1", "RSI_1D", "Vol_x", "Base_10D_%", "Setup", "Chart"
+                ]]
+                st.dataframe(
+                    df_inv,
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("सध्याच्या निकषानुसार कोणताही Investment स्टॉक सापडला नाही.")
+
+    render_investment_screener_tab()
+
+
+elif selected_tab == TAB_OPTIONS[5]:
     @st.fragment
     def render_news_tab_fragment():
         st.subheader("📰 टॅब ५: Next-Day High-Impact Stock News (पुढच्या दिवसावर सर्वाधिक परिणाम करणारे स्टॉक्स)")
@@ -4355,7 +4635,7 @@ elif selected_tab == TAB_OPTIONS[4]:
 # ==============================================================================
 # TAB 5: INTRADAY BACKTESTING (5D / 14D ROOT CAUSE) & NEXT-DAY WATCHLIST
 # ==============================================================================
-elif selected_tab == TAB_OPTIONS[1]:
+elif selected_tab == TAB_OPTIONS[3]:
     @st.fragment
     def render_backtesting_tab():
         st.subheader("🔬 टॅब २: Top Gainers & Top Losers (2% ते 10%) बॅकटेस्टिंग व Parameter-wise Fit (%)")
