@@ -3341,6 +3341,55 @@ def _backtest_single_stock_worker(item, params):
 
 
 # ==============================================================================
+# SMART MONEY FLOW (SMF) + MTF ORDER BLOCK & BR BREAKOUT (VIDEO APPROXIMATION)
+# ==============================================================================
+def compute_smf_mtf_signals(
+    df_5m: pd.DataFrame,
+    df_1d: pd.DataFrame,
+    ema_fast: int = 20,
+    ema_slow: int = 50,
+    lookback: int = 20,
+    vol_mult: float = 1.5,
+) -> pd.DataFrame:
+    """
+    व्हिडिओमधील Smart Money Flow (Trend Ribbon) + 1D Order Block (Prev Day Low Ref)
+    + Breakout (BR) + Volume Spike लॉजिकचे अंदाजित (approximation) रूपांतर.
+    """
+    if df_5m is None or df_5m.empty or df_1d is None or df_1d.empty:
+        return pd.DataFrame()
+    d5 = df_5m.copy().sort_values("datetime").reset_index(drop=True)
+    d1 = df_1d.copy().sort_values("datetime").reset_index(drop=True)
+
+    # Trend Ribbon (Smart Money Flow proxy)
+    d5["ema_fast"] = d5["close"].ewm(span=ema_fast, adjust=False).mean()
+    d5["ema_slow"] = d5["close"].ewm(span=ema_slow, adjust=False).mean()
+    d5["bull_ribbon"] = d5["ema_fast"] > d5["ema_slow"]
+
+    # Breakout (BR) + Volume Spike
+    d5["prev_high"] = d5["high"].shift(1).rolling(lookback).max()
+    d5["vol_sma20"] = d5["volume"].rolling(20).mean()
+    d5["vol_ratio"] = (d5["volume"] / d5["vol_sma20"].replace(0, float("nan"))).fillna(1.0)
+    d5["vol_spike"] = d5["vol_ratio"] > vol_mult
+
+    # 1D Previous Low (MTF Demand / Order Block reference)
+    d1["date"] = pd.to_datetime(d1["datetime"]).dt.date
+    d1["prev_d_low"] = d1["low"].shift(1)
+    d5["date"] = pd.to_datetime(d5["datetime"]).dt.date
+    d5 = d5.merge(d1[["date", "prev_d_low"]], on="date", how="left")
+    d5["prev_d_low"] = d5["prev_d_low"].ffill()
+
+    # Screener / Signal flags
+    d5["near_1d_ob"] = (
+        d5["prev_d_low"].notna()
+        & (d5["low"] <= d5["prev_d_low"] * 1.01)
+        & (d5["close"] >= d5["prev_d_low"])
+    )
+    d5["br_signal"] = (d5["close"] > d5["prev_high"]) & d5["bull_ribbon"] & d5["vol_spike"]
+    d5["screener_pass"] = d5["br_signal"] | (d5["bull_ribbon"] & d5["near_1d_ob"] & d5["vol_spike"])
+    return d5
+
+
+# ==============================================================================
 # BOTTOM ENTRY (PRE-BULLISH) + EXACT EXIT + INVESTMENT (SWING) SEPARATE ENGINES
 # ==============================================================================
 def compute_bottom_entry_and_exits(df_daily, df_5m=None, current_price=0.0):
@@ -4549,6 +4598,93 @@ elif selected_tab == TAB_OPTIONS[3]:
 
 
 # ==============================================================================
+# ==============================================================================
+# TAB 4A (VIDEO LOGIC): SMART MONEY FLOW + MTF ORDER BLOCK & BR BREAKOUT
+# ==============================================================================
+if selected_tab == TAB_OPTIONS[3]:
+    st.divider()
+    with st.expander("🌊 Smart Money Flow (SMF) + MTF Order Block & BR Breakout Screener (व्हिडिओ लॉजिक)", expanded=True):
+        st.caption(
+            "व्हिडिओमधील लॉजिकवर आधारित अंदाजित (approximation) स्क्रीनर: "
+            "**EMA Trend Ribbon (20/50)** + **1D Previous Low (Order Block / Demand Ref)** + "
+            "**Breakout (`BR`)** + **Volume Spike**."
+        )
+        smf_c1, smf_c2, smf_c3, smf_c4, smf_c5 = st.columns(5)
+        with smf_c1:
+            smf_fast = st.number_input("Fast EMA", min_value=5, max_value=50, value=20, step=1, key="smf_fast")
+        with smf_c2:
+            smf_slow = st.number_input("Slow EMA", min_value=10, max_value=200, value=50, step=1, key="smf_slow")
+        with smf_c3:
+            smf_lookback = st.number_input("Breakout Lookback", min_value=5, max_value=60, value=20, step=1, key="smf_lb")
+        with smf_c4:
+            smf_vol_mult = st.slider("Volume Multiplier (x)", 1.0, 3.5, 1.5, 0.1, key="smf_vol")
+        with smf_c5:
+            smf_cap = st.slider("स्कॅन स्टॉक्स (API Safe)", 5, 60, 25, 5, key="smf_cap")
+
+        if st.button("🌊 SMF + MTF Order Block (BR) स्टॉक्स शोधा", type="primary", use_container_width=True, key="btn_smf_scan"):
+            cur_st_smf = load_store()
+            tok_smf = cur_st_smf.get("access_token", "").strip()
+            cid_smf = cur_st_smf.get("client_id", "").strip()
+            if not tok_smf or not cid_smf:
+                st.warning("कृपया आधी वर जाऊन Fyers Access Token जनरेट करा.")
+            else:
+                fyers_smf = fyersModel.FyersModel(client_id=cid_smf, is_async=False, token=tok_smf, log_path="")
+                smf_hits = []
+                smf_pool = fno_list[:smf_cap]
+                p_smf = st.progress(0)
+                st_smf = st.empty()
+                for idx_s, (f_sym, s_name, sec) in enumerate(smf_pool):
+                    p_smf.progress((idx_s + 1) / max(len(smf_pool), 1))
+                    st_smf.caption(f"🌊 SMF स्कॅन: {idx_s + 1}/{len(smf_pool)} — {s_name}")
+                    try:
+                        df_d_s = get_candles(fyers_smf, f_sym, "D", 15)
+                        df_5_s = get_closed_5m_df(get_candles(fyers_smf, f_sym, "5", 5))
+                        if df_d_s.empty or df_5_s.empty:
+                            continue
+                        df_sig = compute_smf_mtf_signals(
+                            df_5m=df_5_s,
+                            df_1d=df_d_s,
+                            ema_fast=int(smf_fast),
+                            ema_slow=int(smf_slow),
+                            lookback=int(smf_lookback),
+                            vol_mult=float(smf_vol_mult),
+                        )
+                        if df_sig.empty:
+                            continue
+                        last = df_sig.iloc[-1]
+                        if bool(last.get("screener_pass", False)):
+                            sig_lbl = "🚀 BR Breakout" if bool(last.get("br_signal", False)) else "🟢 1D OB Bounce"
+                            smf_hits.append({
+                                "Signal": sig_lbl,
+                                "Stock": s_name,
+                                "Sector": sec,
+                                "Time": last["datetime"].strftime("%d-%b %H:%M"),
+                                "LTP": round(float(last["close"]), 2),
+                                "Prev_1D_Low_OB": round(float(last["prev_d_low"]), 2) if pd.notna(last["prev_d_low"]) else None,
+                                "EMA_Fast": round(float(last["ema_fast"]), 2),
+                                "EMA_Slow": round(float(last["ema_slow"]), 2),
+                                "Vol_x": round(float(last["vol_ratio"]), 2),
+                                "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(s_name)}",
+                            })
+                    except Exception:
+                        pass
+                p_smf.empty()
+                st_smf.empty()
+                st.session_state["smf_mtf_hits"] = smf_hits
+
+        if "smf_mtf_hits" in st.session_state:
+            smf_list = st.session_state["smf_mtf_hits"]
+            if smf_list:
+                st.success(f"🎯 {len(smf_list)} स्टॉक्समध्ये SMF Ribbon + MTF Order Block / BR Breakout सिग्नल सापडला!")
+                st.dataframe(
+                    pd.DataFrame(smf_list),
+                    column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("सध्याच्या पॅरामीटर्सनुसार कोणताही SMF + MTF Order Block / BR Breakout स्टॉक आढळला नाही.")
+
 # ==============================================================================
 # TAB 4B (STRICTLY INTRADAY): STRONG BOTTOM-ENTRY PRE-BULLISH + ENTRY/EXIT
 # ==============================================================================
