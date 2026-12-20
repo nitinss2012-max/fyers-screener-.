@@ -139,7 +139,6 @@ def get_universes():
     n500 = load_local_symbol_list(["nifty500_stocks.csv", "nifty500.csv", "ind_nifty500list.csv"])
     fno = load_local_symbol_list(["fno_stocks.csv", "fno.csv"])
     if not n500:
-        # Fallback core liquid NSE universe if CSV is missing
         n500 = [
             "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "BHARTIARTL", "ITC", "SBIN",
             "LT", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "MARUTI", "SUNPHARMA", "TITAN",
@@ -233,16 +232,12 @@ def detect_bullish_candle(df: pd.DataFrame) -> str:
     lower_wick = min(c["open"], c["close"]) - c["low"]
     upper_wick = c["high"] - max(c["open"], c["close"])
 
-    # Bullish Engulfing
     if c["close"] > c["open"] and p["close"] < p["open"] and c["close"] >= p["open"] and c["open"] <= p["close"]:
         return "Bullish Engulfing"
-    # Hammer / Pin Bar
     if lower_wick >= 2.0 * max(body, 0.01 * c["close"]) and upper_wick <= 0.35 * rng and c["close"] >= c["open"]:
         return "Bullish Hammer"
-    # Strong Marubozu / Momentum Green
     if c["close"] > c["open"] and (body / rng) >= 0.65:
         return "Strong Bullish"
-    # Normal Green Close
     if c["close"] > c["open"] and c["close"] > p["close"]:
         return "Bullish Continuation"
     return "None"
@@ -269,7 +264,6 @@ def detect_bearish_candle(df: pd.DataFrame) -> str:
 # 9. NSE POST-MARKET DELIVERY CSV AUTO-FETCHER
 # ---------------------------------------------------------------------------
 def fetch_nse_delivery_csv(target_date: date):
-    # Format: sec_bhavdata_full_DDMMYYYY.csv
     d_str = target_date.strftime("%d%m%Y")
     urls = [
         f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d_str}.csv",
@@ -296,7 +290,6 @@ def normalize_nse_csv(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df.columns = [str(c).strip().upper() for c in df.columns]
 
-    # Filter EQ series only (remove BE, SM, BZ, ETF noise)
     if "SERIES" in df.columns:
         df["SERIES"] = df["SERIES"].astype(str).str.strip().str.upper()
         df = df[df["SERIES"] == "EQ"]
@@ -316,7 +309,6 @@ def normalize_nse_csv(df: pd.DataFrame) -> pd.DataFrame:
     out["deliv_pct"] = pd.to_numeric(df[deliv_col], errors="coerce") if deliv_col else 0.0
     if turn_col:
         tv = pd.to_numeric(df[turn_col], errors="coerce").fillna(0)
-        # NSE sec_bhavdata_full stores TURNOVER_LACS in Lakhs -> convert to Crores
         out["turnover_cr"] = tv / 100.0 if "LACS" in turn_col else tv / 1e7
     else:
         out["turnover_cr"] = (out["close"].fillna(0) * out["volume"].fillna(0)) / 1e7
@@ -395,7 +387,6 @@ with st.expander("📲 Telegram & Mobile Notification Settings"):
         ok = send_telegram_message(f"✅ <b>भारत मार्केट</b> Telegram कनेक्शन यशस्वी! ({now_ist().strftime('%d-%b %H:%M IST')})")
         st.success("Telegram अलर्ट पाठवला!" if ok else "Telegram सेटिंग्स तपासा.")
 
-# Global Markets Table
 st.subheader("🌐 Global Markets Performance (यादी)")
 gm_df = fetch_global_markets()
 st.dataframe(gm_df, use_container_width=True, hide_index=True)
@@ -452,11 +443,9 @@ if selected_tab == TAB_OPTIONS[0]:
             res_df = pd.DataFrame(rows)
             st.dataframe(res_df, use_container_width=True, hide_index=True)
             if send_idx_tg and not res_df.empty:
-                msg = f"<b>📊 भारत मार्केट 15m Index Update ({now_ist().strftime('%H:%M')})</b>
-"
+                msg = f"<b>📊 भारत मार्केट 15m Index Update ({now_ist().strftime('%H:%M')})</b>\n"
                 for _, r in res_df.iterrows():
-                    msg += f"
-• <b>{r['Index']}</b>: {r['LTP']} | {r['Signal']} | RSI: {r['RSI(14)']} | {r['Candle']}"
+                    msg += f"\n• <b>{r['Index']}</b>: {r['LTP']} | {r['Signal']} | RSI: {r['RSI(14)']} | {r['Candle']}"
                 send_telegram_message(msg)
 
 # ---------------------------------------------------------------------------
@@ -497,7 +486,6 @@ elif selected_tab == TAB_OPTIONS[1]:
             for idx, sym in enumerate(scan_list):
                 status.text(f"स्कॅनिंग {idx+1}/{len(scan_list)}: {sym}")
                 progress.progress((idx + 1) / max(len(scan_list), 1))
-                # Safe throttle to avoid Fyers 429 rate limit
                 time.sleep(0.18)
 
                 res = "15" if is_intraday else "D"
@@ -512,7 +500,6 @@ elif selected_tab == TAB_OPTIONS[1]:
                 last = df.iloc[-1]
                 prev = df.iloc[-2]
 
-                # Calculate % change safely
                 if is_intraday:
                     last_day = last["dt"].date()
                     today_df = df[df["dt"].dt.date == last_day].copy()
@@ -568,11 +555,9 @@ elif selected_tab == TAB_OPTIONS[1]:
                 st.success(f"✅ {len(out_df)} स्टॉक्स सापडले!")
                 st.dataframe(out_df, use_container_width=True, hide_index=True)
                 if send_t2_tg:
-                    msg = f"<b>🚀 भारत मार्केट ({mode.split()[0]}) स्टॉक्स ({len(out_df)})</b>
-"
+                    msg = f"<b>🚀 भारत मार्केट ({mode.split()[0]}) स्टॉक्स ({len(out_df)})</b>\n"
                     for _, r in out_df.head(10).iterrows():
-                        msg += f"
-• <b>{r['Stock']}</b>: ₹{r['LTP']} ({r['Chg %']:+.2f}%) | RVOL:{r['RVOL (x)']}x | RSI:{r['RSI (14)']}"
+                        msg += f"\n• <b>{r['Stock']}</b>: ₹{r['LTP']} ({r['Chg %']:+.2f}%) | RVOL:{r['RVOL (x)']}x | RSI:{r['RSI (14)']}"
                     send_telegram_message(msg)
             else:
                 st.info("निवडलेल्या अटींनुसार स्टॉक जुळला नाही. `Min Volume Mult` (1.0x वर), `RSI` (45 वर) किंवा `Breakout अनिवार्य` अनचेक करून पुन्हा तपासा.")
@@ -611,7 +596,6 @@ elif selected_tab == TAB_OPTIONS[2]:
             except Exception as e:
                 st.error(f"CSV वाचताना एरर: {e}")
         else:
-            # Try target date and previous 5 days (weekends/holidays)
             for back in range(6):
                 d_try = target_dt - timedelta(days=back)
                 raw_df, source_label = fetch_nse_delivery_csv(d_try)
@@ -628,7 +612,6 @@ elif selected_tab == TAB_OPTIONS[2]:
                 n500_set = set(n500_list)
                 df_norm = df_norm[df_norm["symbol"].isin(n500_set)].copy()
 
-            # Pre-filter by Delivery %, Turnover, and positive day move
             df_cand = df_norm[
                 (df_norm["deliv_pct"] >= min_deliv)
                 & (df_norm["turnover_cr"] >= min_turnover)
@@ -683,7 +666,6 @@ elif selected_tab == TAB_OPTIONS[2]:
                 prog.empty()
                 stat.empty()
             else:
-                # CSV-only fast output when Fyers token is not active
                 for _, row in df_cand.iterrows():
                     results.append({
                         "Sentiment": "🟢 Bullish",
@@ -703,11 +685,9 @@ elif selected_tab == TAB_OPTIONS[2]:
                 st.success(f"✅ {len(out_df)} स्टॉक्स सापडले!")
                 st.dataframe(out_df, use_container_width=True, hide_index=True)
                 if send_t3_tg:
-                    msg = f"<b>📥 भारत मार्केट Post-Market High Delivery ({len(out_df)})</b>
-"
+                    msg = f"<b>📥 भारत मार्केट Post-Market High Delivery ({len(out_df)})</b>\n"
                     for _, r in out_df.head(10).iterrows():
-                        msg += f"
-• <b>{r['Stock']}</b>: ₹{r['Close']} ({r['Chg %']:+.2f}%) | Deliv:{r['Delivery %']}% | Vol:{r['Vol Mult (x)']}x"
+                        msg += f"\n• <b>{r['Stock']}</b>: ₹{r['Close']} ({r['Chg %']:+.2f}%) | Deliv:{r['Delivery %']}% | Vol:{r['Vol Mult (x)']}x"
                     send_telegram_message(msg)
             else:
                 st.info("निवडलेल्या अटींनुसार कोणताही स्टॉक जुळला नाही. `Min Delivery %` (35%), `Min Vol Mult` (1.0x) किंवा `Breakout अनिवार्य` अनचेक करून पुन्हा तपासा.")
@@ -729,8 +709,7 @@ elif selected_tab == TAB_OPTIONS[3]:
                     title = it.findtext("title", "")
                     link = it.findtext("link", "")
                     pub = it.findtext("pubDate", "")
-                    st.markdown(f"- **[{title}]({link})**  
-  *{pub}*")
+                    st.markdown(f"- **[{title}]({link})**  \n  *{pub}*")
             else:
                 st.warning("बातम्या लोड झाल्या नाहीत.")
         except Exception as e:
