@@ -8,15 +8,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone, time as dt_time
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlparse
-
 import pandas as pd
 import requests
 import streamlit as st
 from fyers_apiv3 import fyersModel
 
+# ==============================================================================
+# PAGE CONFIG & COMPACT MOBILE-FRIENDLY STYLING (NO DIMMING, VERTICAL TABS)
+# ==============================================================================
 st.set_page_config(page_title="भारत मार्केट", page_icon="📊", layout="wide")
 
-# Mobile-friendly compact CSS + Vertical Stacked Navigation + Zero Dimming
 st.markdown(
     """
     <style>
@@ -28,11 +29,10 @@ st.markdown(
         filter: none !important;
         transition: none !important;
     }
-
-    .stApp h1 { font-size: 1.3rem !important; line-height: 1.25 !important; margin-bottom: 0.25rem !important; }
-    .stApp h2 { font-size: 1.1rem !important; line-height: 1.25 !important; margin-bottom: 0.25rem !important; }
+    .stApp h1 { font-size: 1.32rem !important; line-height: 1.3 !important; margin-bottom: 0.3rem !important; }
+    .stApp h2 { font-size: 1.10rem !important; line-height: 1.3 !important; margin-bottom: 0.25rem !important; }
     .stApp h3 { font-size: 0.98rem !important; line-height: 1.25 !important; margin-bottom: 0.2rem !important; }
-    .stApp h4 { font-size: 0.9rem !important; line-height: 1.2 !important; margin-bottom: 0.2rem !important; }
+    .stApp h4 { font-size: 0.90rem !important; line-height: 1.25 !important; margin-bottom: 0.15rem !important; }
 
     div[data-testid="stRadio"] > div[role="radiogroup"] {
         display: flex;
@@ -50,64 +50,45 @@ st.markdown(
         transition: all 0.15s ease;
     }
     div[data-testid="stRadio"] > div[role="radiogroup"] > label:hover {
-        border-color: #ff4b4b;
-        background-color: rgba(255, 75, 75, 0.08);
+        border-color: #00b09b;
+        background-color: rgba(0, 176, 155, 0.08);
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.markdown(
-    "<div style='font-size:1.25rem; font-weight:700; margin-bottom:0.2rem;'>📊 भारत मार्केट — SMF + MTF Edition</div>",
-    unsafe_allow_html=True,
-)
+st.markdown("<div style='font-size:1.25rem; font-weight:700; margin-bottom:0.2rem;'>📊 भारत मार्केट — SMF + MTF Order Block Screener</div>", unsafe_allow_html=True)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN_FILE = "token_store.json"
 ALERT_STATE_FILE = "bg_alerts_state.json"
 DEFAULT_REDIRECT_URI = "https://trade.fyers.in/api-login/redirect-uri/index.html"
 
-GLOBAL_INDICES = [
-    ("🇺🇸 S&P 500", "^GSPC"),
-    ("🇺🇸 Nasdaq", "^IXIC"),
-    ("🇺🇸 Dow Jones", "^DJI"),
-    ("🇯🇵 Nikkei 225", "^N225"),
-    ("🇭🇰 Hang Seng", "^HSI"),
-    ("🇩🇪 DAX", "^GDAXI"),
-    ("🇬🇧 FTSE 100", "^FTSE"),
-    ("🛢️ Brent Crude", "BZ=F"),
-    ("🥇 Gold", "GC=F"),
+GLOBAL_MARKETS_CONFIG = [
+    ("Dow Jones", "^DJI", "US Index"),
+    ("Nasdaq", "^IXIC", "US Tech"),
+    ("GIFT / SGX Nifty", "^NSEI", "India Proxy"),
+    ("Nikkei 225", "^N225", "Asia / Japan"),
+    ("Gold", "GC=F", "Commodity"),
+    ("Crude Oil (WTI)", "CL=F", "Energy"),
 ]
 
 HIGH_IMPACT_KEYWORDS = {
-    "order win / contract": (["order", "wins", "won", "bagged", "contract", "mou", "partnership", "deal", "awarded"], 3),
-    "earnings / results": (["q1", "q2", "q3", "q4", "profit", "revenue", "ebitda", "results", "earnings", "margin", "guidance"], 3),
-    "regulatory / usfda / sebi": (["usfda", "sebi", "rbi", "approval", "approved", "clearance", "penalty", "fine", "notice", "raid", "probe", "ban", "show cause"], 4),
-    "corporate action / m&a": (["dividend", "bonus", "buyback", "split", "acquisition", "acquire", "merger", "demerger", "stake buy", "fund raise", "qip"], 3),
-    "brokerage rating / target": (["upgrade", "downgrade", "target raised", "target cut", "outperform", "buy rating", "sell rating", "overweight", "underweight"], 2),
-    "management / governance": (["resign", "resignation", "ceo", "cfo", "md", "appointed", "fraud", "default", "fire"], 3),
+    "Order Win / Contract": (["order", "wins", "won", "bagged", "contract", "mou", "partnership", "deal", "awarded"], 3),
+    "Earnings / Results": (["q1", "q2", "q3", "q4", "profit", "revenue", "ebitda", "results", "earnings", "margin", "guidance"], 3),
+    "Regulatory / USFDA / SEBI": (["usfda", "sebi", "rbi", "approval", "approved", "clearance", "penalty", "fine", "notice", "raid", "probe", "ban"], 4),
+    "Corporate Action / M&A": (["dividend", "bonus", "buyback", "split", "acquisition", "acquire", "merger", "demerger", "stake buy", "qip"], 3),
+    "Brokerage Rating": (["upgrade", "downgrade", "target raised", "target cut", "outperform", "buy rating", "sell rating"], 2),
+    "Management / Governance": (["resign", "resignation", "ceo", "cfo", "md", "appointed", "fraud", "default"], 3),
 }
-
-BULLISH_WORDS = [
-    "order", "wins", "won", "bagged", "profit", "surge", "jump", "approval", "approved",
-    "usfda", "dividend", "bonus", "buyback", "upgrade", "target raised", "outperform",
-    "buy rating", "partnership", "contract", "acquisition", "acquire", "expansion", "strong",
-    "record", "growth", "rises", "gains", "stake buy", "relief", "clearance"
-]
-
-BEARISH_WORDS = [
-    "loss", "fall", "falls", "drop", "plunge", "penalty", "fine", "raid", "sebi", "notice",
-    "downgrade", "cut", "sell rating", "fraud", "default", "resign", "resignation",
-    "probe", "investigation", "recall", "warning", "weak", "slump", "decline", "fire",
-    "ban", "suspend", "dispute", "tax demand", "show cause"
-]
-
+BULLISH_WORDS = ["order", "wins", "won", "bagged", "profit", "surge", "jump", "approval", "approved", "usfda", "dividend", "bonus", "buyback", "upgrade", "target raised", "outperform", "buy rating", "contract", "expansion", "strong", "record", "growth", "rises", "gains", "clearance"]
+BEARISH_WORDS = ["loss", "fall", "falls", "drop", "plunge", "penalty", "fine", "raid", "sebi", "notice", "downgrade", "cut", "sell rating", "fraud", "default", "resign", "probe", "investigation", "warning", "weak", "slump", "decline", "ban", "dispute"]
 BLOCKED_SOURCES = ["upstox", "groww", "angelone", "5paisa", "zerodha", "icicidirect", "hdfcsec"]
 
 
 # ==============================================================================
-# STORE, AUTH & TELEGRAM / MOBILE NOTIFICATION HELPERS (UNCHANGED FLOW)
+# LOGIN / TOKEN STORE & TELEGRAM / MOBILE NOTIFICATION (SAME AS BEFORE)
 # ==============================================================================
 def load_store():
     data = {
@@ -125,7 +106,7 @@ def load_store():
         try:
             with open(TOKEN_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-                for k in data:
+                for k in data.keys():
                     if k in saved and saved[k] not in ("", None):
                         data[k] = saved[k]
         except Exception:
@@ -133,32 +114,31 @@ def load_store():
     return data
 
 
-def save_store(
-    client_id,
-    secret_key,
-    redirect_uri,
-    access_token,
-    token_date,
-    telegram_bot_token="",
-    telegram_chat_id="",
-    ntfy_topic="",
-    bg_worker_enabled=True,
-):
+def save_store(client_id, secret_key, redirect_uri, access_token, token_date,
+               telegram_bot_token="", telegram_chat_id="", ntfy_topic="", bg_worker_enabled=True):
     with open(TOKEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "client_id": str(client_id).strip(),
-                "secret_key": str(secret_key).strip(),
-                "redirect_uri": str(redirect_uri).strip(),
-                "access_token": str(access_token).strip(),
-                "token_date": token_date,
-                "telegram_bot_token": str(telegram_bot_token).strip(),
-                "telegram_chat_id": str(telegram_chat_id).strip(),
-                "ntfy_topic": str(ntfy_topic).strip(),
-                "bg_worker_enabled": bool(bg_worker_enabled),
-            },
-            f,
-        )
+        json.dump({
+            "client_id": str(client_id).strip(),
+            "secret_key": str(secret_key).strip(),
+            "redirect_uri": str(redirect_uri).strip(),
+            "access_token": str(access_token).strip(),
+            "token_date": token_date,
+            "telegram_bot_token": str(telegram_bot_token).strip(),
+            "telegram_chat_id": str(telegram_chat_id).strip(),
+            "ntfy_topic": str(ntfy_topic).strip(),
+            "bg_worker_enabled": bool(bg_worker_enabled),
+        }, f)
+
+
+def extract_auth_code(raw_input):
+    text = raw_input.strip()
+    if "auth_code=" in text:
+        parsed = urlparse(text)
+        qs = parse_qs(parsed.query)
+        if "auth_code" in qs and qs["auth_code"]:
+            return qs["auth_code"][0].strip()
+        return text.split("auth_code=", 1)[1].split("&", 1)[0].strip()
+    return text
 
 
 def send_telegram_alert(bot_token, chat_id, message):
@@ -168,12 +148,7 @@ def send_telegram_alert(bot_token, chat_id, message):
         url = f"https://api.telegram.org/bot{bot_token.strip()}/sendMessage"
         resp = requests.post(
             url,
-            json={
-                "chat_id": chat_id.strip(),
-                "text": message,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
+            json={"chat_id": chat_id.strip(), "text": message, "parse_mode": "HTML", "disable_web_page_preview": True},
             timeout=10,
         )
         if resp.status_code == 200 and resp.json().get("ok"):
@@ -188,15 +163,10 @@ def send_mobile_push_alert(ntfy_topic, title, message):
         return False, "ntfy Topic दिलेला नाही."
     try:
         clean_topic = ntfy_topic.strip().replace("https://ntfy.sh/", "").strip("/")
-        url = f"https://ntfy.sh/{clean_topic}"
         resp = requests.post(
-            url,
+            f"https://ntfy.sh/{clean_topic}",
             data=message.encode("utf-8"),
-            headers={
-                "Title": title.encode("utf-8"),
-                "Priority": "high",
-                "Tags": "chart_with_upwards_trend",
-            },
+            headers={"Title": title.encode("utf-8"), "Priority": "high", "Tags": "chart_with_upwards_trend"},
             timeout=10,
         )
         if resp.status_code in (200, 204):
@@ -239,25 +209,49 @@ def dispatch_unique_notification(dedup_key, tg_token, tg_chat_id, ntfy_topic, tg
     return True
 
 
-def extract_auth_code(raw_input):
-    text = raw_input.strip()
-    if "auth_code=" in text:
-        parsed = urlparse(text)
-        qs = parse_qs(parsed.query)
-        if "auth_code" in qs and qs["auth_code"]:
-            return qs["auth_code"][0].strip()
-        part = text.split("auth_code=", 1)[1]
-        return part.split("&", 1)[0].strip()
-    return text
+# ==============================================================================
+# GLOBAL MARKETS SNAPSHOT (ZERO FYERS QUOTA — SHOWN BEFORE TABS)
+# ==============================================================================
+@st.cache_data(ttl=180, show_spinner=False)
+def fetch_global_markets_snapshot():
+    """Fetches Dow Jones, Nasdaq, GIFT/SGX Nifty proxy, Nikkei 225, Gold, Crude Oil."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    rows = []
+    for name, ticker, category in GLOBAL_MARKETS_CONFIG:
+        price, chg, chg_pct = None, None, None
+        status = "⚪ Flat"
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?interval=1d&range=5d"
+            r = requests.get(url, headers=headers, timeout=6)
+            if r.status_code == 200:
+                res = r.json().get("chart", {}).get("result", [])
+                if res:
+                    meta = res[0].get("meta", {})
+                    price = meta.get("regularMarketPrice")
+                    prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+                    if price is not None and prev not in (None, 0):
+                        chg = float(price) - float(prev)
+                        chg_pct = (chg / float(prev)) * 100.0
+                        status = "🟢 Bullish" if chg_pct > 0.05 else ("🔴 Bearish" if chg_pct < -0.05 else "🟡 Flat")
+        except Exception:
+            pass
+
+        rows.append({
+            "Market": name,
+            "Category": category,
+            "Last Price": round(float(price), 2) if price is not None else "N/A",
+            "Change": round(float(chg), 2) if chg is not None else "N/A",
+            "Change %": round(float(chg_pct), 2) if chg_pct is not None else "N/A",
+            "Trend": status,
+        })
+    return pd.DataFrame(rows)
 
 
 # ==============================================================================
-# STOCK UNIVERSE (NIFTY 500 EXCLUDING F&O)
+# STOCK UNIVERSE LOADER (NIFTY 500 EXCLUDING FnO)
 # ==============================================================================
 def load_stock_universe(csv_path: str) -> list:
-    rows = []
-    seen = set()
-    universe = []
+    rows, seen, universe = [], set(), []
     if csv_path and os.path.exists(csv_path):
         try:
             df_list = pd.read_csv(csv_path)
@@ -269,20 +263,9 @@ def load_stock_universe(csv_path: str) -> list:
                 if not raw_sym or raw_sym.lower() == "nan":
                     continue
                 sector_val = str(r.get(sec_col, "Nifty 500")).strip() if sec_col else "Nifty 500"
-                if not sector_val or sector_val.lower() == "nan":
-                    sector_val = "Nifty 500"
-                rows.append((raw_sym, sector_val))
+                rows.append((raw_sym, sector_val if sector_val and sector_val.lower() != "nan" else "Nifty 500"))
         except Exception:
             rows = []
-
-    if not rows:
-        rows = [
-            ("APARINDS", "Capital Goods"),
-            ("KPITTECH", "IT"),
-            ("SUZLON", "Energy"),
-            ("CAMS", "Financial Services"),
-            ("MAZDA", "Capital Goods"),
-        ]
 
     for raw_sym, sector in rows:
         sym_clean = str(raw_sym).strip().upper()
@@ -305,36 +288,7 @@ def load_stock_universe(csv_path: str) -> list:
 
 
 # ==============================================================================
-# GLOBAL MARKETS SNAPSHOT (SHOWN ABOVE TABS)
-# ==============================================================================
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_global_market_performance():
-    results = []
-    headers = {"User-Agent": "Mozilla/5.0"}
-    for label, ticker in GLOBAL_INDICES:
-        try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(ticker)}?range=5d&interval=1d"
-            r = requests.get(url, headers=headers, timeout=5)
-            if r.status_code != 200:
-                continue
-            js = r.json()
-            meta = js["chart"]["result"][0]["meta"]
-            price = meta.get("regularMarketPrice")
-            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
-            if price is not None and prev and prev > 0:
-                chg_pct = ((float(price) - float(prev)) / float(prev)) * 100.0
-                results.append({
-                    "Market": label,
-                    "Price": round(float(price), 2),
-                    "Chg_%": round(chg_pct, 2),
-                })
-        except Exception:
-            pass
-    return results
-
-
-# ==============================================================================
-# FYERS & NSE DATA FETCHERS
+# FAST DATA FETCHERS (FYERS + ZERO-QUOTA FALLBACK FOR FULL 500 SCAN)
 # ==============================================================================
 def get_candles(fyers, symbol, resolution, days_back, end_dt=None):
     end_date = end_dt if end_dt is not None else datetime.now(IST)
@@ -350,99 +304,74 @@ def get_candles(fyers, symbol, resolution, days_back, end_dt=None):
     for attempt in range(2):
         try:
             res = fyers.history(data=data)
-            if res.get("s") == "ok" and res.get("candles"):
+            if res.get("s") == "ok" and "candles" in res and len(res["candles"]) > 0:
                 df = pd.DataFrame(res["candles"], columns=["timestamp", "open", "high", "low", "close", "volume"])
                 df["datetime"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
                 return df
             msg_low = str(res.get("message", "")).lower()
-            if ("rate" in msg_low or "limit" in msg_low) and attempt == 0:
-                time.sleep(0.4)
+            if ("rate" in msg_low or "limit" in msg_low or "many" in msg_low) and attempt == 0:
+                time.sleep(0.35)
                 continue
             break
         except Exception:
-            time.sleep(0.3)
+            if attempt == 0:
+                time.sleep(0.25)
     return pd.DataFrame()
 
 
-def _fetch_nse_daily_fallback(short_symbol, days_back=120):
+def fetch_yahoo_daily_fallback(short_symbol, range_str="6mo"):
+    """Fast zero-Fyers-quota daily OHLCV fallback so all 500 stocks scan reliably."""
     try:
-        end_date = datetime.now(IST)
-        start_date = end_date - timedelta(days=days_back)
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json, text/plain, */*",
-            "Referer": f"https://www.nseindia.com/get-quotes/equity?symbol={urllib.parse.quote(short_symbol)}",
-        }
-        sess = requests.Session()
-        sess.get("https://www.nseindia.com", headers=headers, timeout=5)
-        url = (
-            f"https://www.nseindia.com/api/historical/cm/equity?symbol={urllib.parse.quote(short_symbol)}"
-            f"&series=[%22EQ%22]&from={start_date.strftime('%d-%m-%Y')}&to={end_date.strftime('%d-%m-%Y')}"
-        )
-        resp = sess.get(url, headers=headers, timeout=8)
-        if resp.status_code == 200:
-            rows = resp.json().get("data", [])
-            recs = []
-            for r in rows:
-                dt_str = r.get("CH_TIMESTAMP")
-                if not dt_str:
-                    continue
-                dt_obj = datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=IST)
-                recs.append({
-                    "timestamp": int(dt_obj.timestamp()),
-                    "open": float(r.get("CH_OPENING_PRICE", 0) or 0),
-                    "high": float(r.get("CH_TRADE_HIGH_PRICE", 0) or 0),
-                    "low": float(r.get("CH_TRADE_LOW_PRICE", 0) or 0),
-                    "close": float(r.get("CH_CLOSING_PRICE", 0) or 0),
-                    "volume": float(r.get("CH_TOT_TRADED_QTY", 0) or 0),
-                    "datetime": dt_obj,
-                })
-            if recs:
-                return pd.DataFrame(recs).sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(short_symbol)}.NS?interval=1d&range={range_str}"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+        if r.status_code != 200:
+            return pd.DataFrame()
+        res = r.json().get("chart", {}).get("result", [])
+        if not res:
+            return pd.DataFrame()
+        ts = res[0].get("timestamp", [])
+        quote = (res[0].get("indicators", {}).get("quote", [{}]) or [{}])[0]
+        if not ts:
+            return pd.DataFrame()
+        df = pd.DataFrame({
+            "timestamp": ts,
+            "open": quote.get("open", []),
+            "high": quote.get("high", []),
+            "low": quote.get("low", []),
+            "close": quote.get("close", []),
+            "volume": quote.get("volume", []),
+        }).dropna(subset=["open", "high", "low", "close"])
+        if df.empty:
+            return pd.DataFrame()
+        df["volume"] = df["volume"].fillna(0.0)
+        df["datetime"] = pd.to_datetime(df["timestamp"], unit="s", utc=True).dt.tz_convert(IST)
+        return df.reset_index(drop=True)
     except Exception:
-        pass
-    return pd.DataFrame()
+        return pd.DataFrame()
 
 
-def _fetch_nse_n500_gainers(min_pct=2.0, max_pct=10.0, allowed_short_set=None):
-    gainers = []
-    try:
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json, text/plain, */*",
-            "Referer": "https://www.nseindia.com/market-data/live-equity-market",
-        }
-        sess = requests.Session()
-        sess.get("https://www.nseindia.com", headers=headers, timeout=6)
-        resp = sess.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%20500", headers=headers, timeout=8)
-        if resp.status_code == 200:
-            for row in resp.json().get("data", []):
-                sym = str(row.get("symbol", "")).strip().upper()
-                if sym in ("NIFTY 500", ""):
-                    continue
-                if allowed_short_set and sym not in allowed_short_set:
-                    continue
-                pchg = row.get("pChange")
-                if pchg is None:
-                    continue
-                pchg = float(pchg)
-                if min_pct <= pchg <= max_pct:
-                    gainers.append({
-                        "Symbol": sym,
-                        "Fyers_Sym": f"NSE:{sym}-EQ",
-                        "LTP": float(row.get("lastPrice", 0) or 0),
-                        "Day_Chg_%": round(pchg, 2),
-                    })
-    except Exception:
-        pass
-    gainers.sort(key=lambda x: x["Day_Chg_%"], reverse=True)
-    return gainers
+def get_closed_5m_df(df_5m):
+    if df_5m is None or df_5m.empty or len(df_5m) < 3:
+        return pd.DataFrame()
+    now_ist = datetime.now(IST)
+    if (now_ist - df_5m["datetime"].iloc[-1]) < timedelta(minutes=5):
+        return df_5m.iloc[:-1].reset_index(drop=True)
+    return df_5m.reset_index(drop=True)
 
 
 # ==============================================================================
-# CORE INDICATOR: SMF + MTF ORDER BLOCK APPROX (20, 50, 1.5, 20)
-# Matches the TradingView script shown in the user's screenshot
+# SMF + MTF ORDER BLOCK & BR BREAKOUT INDICATOR ENGINE (PHOTO SCRIPT LOGIC)
 # ==============================================================================
+def compute_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    return (100 - (100 / (1 + rs))).fillna(50.0)
+
+
 def compute_smf_mtf_indicator(
     df: pd.DataFrame,
     ema_fast: int = 20,
@@ -450,6 +379,13 @@ def compute_smf_mtf_indicator(
     vol_mult: float = 1.5,
     lookback: int = 20,
 ) -> pd.DataFrame:
+    """
+    EXACT Python implementation of TradingView script shown in photo:
+    SMF + MTF Order Block Approx (20, 50, 1.5, 20)
+    - EMA Ribbon (ema_fast > ema_slow)
+    - Previous Low (OB / Demand Reference)
+    - Breakout (BR) + Volume Spike
+    """
     if df is None or df.empty or len(df) < max(ema_slow, lookback) + 2:
         return pd.DataFrame()
     d = df.copy().sort_values("datetime").reset_index(drop=True)
@@ -457,227 +393,230 @@ def compute_smf_mtf_indicator(
     d["ema_slow"] = d["close"].ewm(span=ema_slow, adjust=False).mean()
     d["bull_ribbon"] = d["ema_fast"] > d["ema_slow"]
     d["prev_high"] = d["high"].shift(1).rolling(lookback).max()
-    d["prev_low_ref"] = d["low"].shift(1)
-    d["vol_sma20"] = d["volume"].rolling(20).mean()
+    d["prev_low_ob"] = d["low"].shift(1).rolling(lookback).min()
+    d["vol_sma20"] = d["volume"].rolling(20, min_periods=5).mean()
     d["vol_ratio"] = (d["volume"] / d["vol_sma20"].replace(0, float("nan"))).fillna(1.0)
-    d["vol_spike"] = d["vol_ratio"] > vol_mult
+    d["vol_spike"] = d["vol_ratio"] >= vol_mult
+    d["rsi_14"] = compute_rsi(d["close"], 14)
+
+    # Core BR signal matching the Pine Script
     d["br_signal"] = (d["close"] > d["prev_high"]) & d["bull_ribbon"] & d["vol_spike"]
-    d["near_ob"] = (
-        d["prev_low_ref"].notna()
-        & (d["low"] <= d["ema_fast"] * 1.015)
-        & (d["close"] >= d["ema_slow"] * 0.995)
-    )
-    d["bottom_entry"] = (
-        d["bull_ribbon"]
-        & (d["low"] <= d["ema_fast"] * 1.01)
-        & (d["close"] > d["open"])
-        & (d["close"] >= d["ema_fast"])
-        & (d["vol_ratio"] >= 1.1)
-    )
+
+    # Bottom-entry detection near Order Block / Demand Low or EMA Ribbon pullback
+    d["near_ob_low"] = d["prev_low_ob"].notna() & (d["low"] <= d["prev_low_ob"] * 1.03) & (d["close"] > d["open"])
+    d["near_ema_ribbon"] = (d["low"] <= d["ema_fast"] * 1.015) & (d["close"] >= d["ema_fast"] * 0.995) & d["bull_ribbon"]
+    d["bottom_entry"] = (d["near_ob_low"] | d["near_ema_ribbon"]) & (d["rsi_14"].between(38, 62))
     return d
 
 
-# ==============================================================================
-# TAB 1: NIFTY & BANKNIFTY 15-MINUTE ANALYSIS (ONE ALERT PER 15m CANDLE)
-# ==============================================================================
-def analyze_index_15m_smf(fyers, index_label, index_symbol):
-    df_15m = get_candles(fyers, index_symbol, "15", 10)
-    if df_15m.empty or len(df_15m) < 55:
-        return None
-    df_ind = compute_smf_mtf_indicator(df_15m, ema_fast=20, ema_slow=50, vol_mult=1.5, lookback=20)
-    if df_ind.empty:
-        return None
+def analyze_technical_chart_1d(d_ind: pd.DataFrame) -> dict:
+    """Performs full technical chart analysis on the enriched indicator DataFrame."""
+    last = d_ind.iloc[-1]
+    prev = d_ind.iloc[-2]
+    cl = float(last["close"])
+    op = float(last["open"])
+    hi = float(last["high"])
+    lo = float(last["low"])
+    ema_f = float(last["ema_fast"])
+    ema_s = float(last["ema_slow"])
+    rsi = float(last["rsi_14"])
+    vol_r = float(last["vol_ratio"])
+    ob_low = float(last["prev_low_ob"]) if pd.notna(last["prev_low_ob"]) else lo
+    res_high = float(last["prev_high"]) if pd.notna(last["prev_high"]) else hi
 
-    last = df_ind.iloc[-1]
-    prev = df_ind.iloc[-2]
-    bar_time = last["datetime"].strftime("%d-%b %H:%M")
-    ltp = round(float(last["close"]), 2)
-    ema20 = round(float(last["ema_fast"]), 2)
-    ema50 = round(float(last["ema_slow"]), 2)
-    bull_ribbon = bool(last["bull_ribbon"])
-    br_sig = bool(last["br_signal"])
-    vol_r = round(float(last["vol_ratio"]), 2)
-
-    if br_sig:
-        bias = "🟢 Bullish (BR Breakout)"
-    elif bull_ribbon and ltp >= ema20:
-        bias = "🟢 Bullish Ribbon"
-    elif (not bull_ribbon) and ltp <= ema20:
-        bias = "🔴 Bearish Ribbon"
+    # Candlestick Pattern
+    rng = max(hi - lo, 1e-6)
+    body = abs(cl - op)
+    lw = min(op, cl) - lo
+    uw = hi - max(op, cl)
+    if (float(prev["close"]) < float(prev["open"])) and (cl > op) and (op <= float(prev["close"]) * 1.003) and (cl >= float(prev["open"]) * 0.997):
+        candle_pat = "Bullish Engulfing"
+    elif lw >= max(body * 1.8, rng * 0.45) and cl >= lo + rng * 0.55:
+        candle_pat = "Hammer / Demand Wick"
+    elif cl > op and (body / rng) >= 0.70:
+        candle_pat = "Bullish Marubozu"
+    elif uw >= max(body * 1.8, rng * 0.45) and cl <= hi - rng * 0.45:
+        candle_pat = "Shooting Star"
+    elif cl < op and (body / rng) >= 0.70:
+        candle_pat = "Bearish Marubozu"
     else:
-        bias = "🟡 Sideways / Consolidation"
+        candle_pat = "Bullish Candle" if cl > op else "Bearish Candle"
 
-    # Simple OI S&R summary if available
-    res_1, sup_1 = None, None
-    try:
-        oc = fyers.optionchain(data={"symbol": index_symbol, "strikecount": 10, "timestamp": ""})
-        if oc.get("s") == "ok" and oc.get("data", {}).get("optionsChain"):
-            strikes = {}
-            for row in oc["data"]["optionsChain"]:
-                ot = str(row.get("option_type", "")).upper()
-                sk = row.get("strike_price")
-                if ot in ("CE", "PE") and sk not in (None, -1, 0):
-                    sk = float(sk)
-                    strikes.setdefault(sk, {"CE_OICH": 0, "PE_OICH": 0})
-                    if ot == "CE":
-                        strikes[sk]["CE_OICH"] = int(row.get("oich", 0) or 0)
-                    else:
-                        strikes[sk]["PE_OICH"] = int(row.get("oich", 0) or 0)
-            if strikes:
-                res_1 = int(max(strikes.items(), key=lambda x: x[1]["CE_OICH"])[0])
-                sup_1 = int(max(strikes.items(), key=lambda x: x[1]["PE_OICH"])[0])
-    except Exception:
-        pass
+    # Support / Resistance / Target / SL
+    support = round(min(ob_low, ema_s), 2)
+    sl = round(max(lo, min(ema_f, ob_low)) * 0.985, 2)
+    if sl >= cl:
+        sl = round(cl * 0.95, 2)
+    risk = max(cl - sl, cl * 0.02)
+    t1 = round(cl + risk * 1.5, 2)
+    t2 = round(cl + risk * 2.5, 2)
 
+    trend = "🟢 Bullish Ribbon" if ema_f > ema_s else "🔴 Bearish Ribbon"
     return {
-        "Index": index_label,
-        "Candle_15m": bar_time,
-        "Spot": ltp,
-        "Signal": bias,
-        "EMA_20": ema20,
-        "EMA_50": ema50,
-        "Vol_x": vol_r,
-        "OI_Resistance": res_1 if res_1 else "-",
-        "OI_Support": sup_1 if sup_1 else "-",
-        "BR_Breakout": "YES" if br_sig else "No",
-        "Prev_Close": round(float(prev["close"]), 2),
+        "Trend": trend,
+        "Candle_Pattern": candle_pat,
+        "RSI": round(rsi, 1),
+        "Vol_x": round(vol_r, 2),
+        "Support_OB": round(support, 2),
+        "Resistance": round(res_high, 2),
+        "Stop_Loss": sl,
+        "Target_1": t1,
+        "Target_2": t2,
     }
 
 
-def _bg_index_15m_worker():
-    """Runs once per 15-minute slot during NSE live market (9:15–15:30 IST)."""
-    while True:
-        try:
-            now_ist = datetime.now(IST)
-            cfg = load_store()
-            today_d = now_ist.strftime("%Y-%m-%d")
-            token_ok = bool(cfg.get("access_token")) and (cfg.get("token_date") == today_d)
-            in_market = (now_ist.weekday() < 5) and (dt_time(9, 15) <= now_ist.time() <= dt_time(15, 30))
-
-            if cfg.get("bg_worker_enabled", True) and token_ok and in_market:
-                fyers = fyersModel.FyersModel(
-                    client_id=cfg["client_id"].strip(),
-                    is_async=False,
-                    token=cfg["access_token"].strip(),
-                    log_path="",
-                )
-                state = load_alert_state()
-                sent_set = set(state.get("sent_keys", []))
-                slot_key = now_ist.strftime("%Y-%m-%d_%H") + f"_{now_ist.minute // 15}"
-
-                for label, sym in [("NIFTY 50", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]:
-                    dedup_key = f"IDX15M|{label}|{slot_key}"
-                    if dedup_key in sent_set:
-                        continue
-                    res = analyze_index_15m_smf(fyers, label, sym)
-                    if res:
-                        tg_html = (
-                            f"<b>📊 15m Live Analysis: {res['Index']}</b>\n"
-                            f"Time: {res['Candle_15m']} | Spot: <b>{res['Spot']}</b>\n"
-                            f"Signal: <b>{res['Signal']}</b>\n"
-                            f"EMA 20/50: {res['EMA_20']} / {res['EMA_50']} | Vol: {res['Vol_x']}x\n"
-                            f"OI S/R: {res['OI_Support']} / {res['OI_Resistance']}"
-                        )
-                        dispatch_unique_notification(
-                            dedup_key,
-                            cfg.get("telegram_bot_token", ""),
-                            cfg.get("telegram_chat_id", ""),
-                            cfg.get("ntfy_topic", ""),
-                            tg_html,
-                            f"{res['Index']} 15m: {res['Signal']}",
-                            f"Spot {res['Spot']} | OI S/R {res['OI_Support']}/{res['OI_Resistance']}",
-                            {
-                                "time": now_ist.strftime("%I:%M %p"),
-                                "stock": res["Index"],
-                                "signal": res["Signal"],
-                                "ltp": res["Spot"],
-                            },
-                            sent_set,
-                            state,
-                        )
-                state["sent_keys"] = list(sent_set)
-                state["last_bg_run"] = now_ist.strftime("%d-%b %I:%M:%S %p IST")
-                save_alert_state(state)
-        except Exception:
-            pass
-
-        now_sec = datetime.now(IST)
-        sleep_secs = 900 - ((now_sec.minute % 15) * 60 + now_sec.second) + 5
-        if sleep_secs < 15:
-            sleep_secs += 900
-        time.sleep(sleep_secs)
-
-
-@st.cache_resource
-def start_bg_worker():
-    t = threading.Thread(target=_bg_index_15m_worker, daemon=True)
-    t.start()
-    return True
-
-
 # ==============================================================================
-# TAB 4: POST-MARKET NEWS HELPERS
+# TAB 1 HELPERS: NIFTY & BANKNIFTY 15-MIN OI + SMF TECHNICAL ANALYSIS
 # ==============================================================================
-def classify_headline_sentiment(headline):
-    low = headline.lower()
-    b_score = sum(1 for w in BULLISH_WORDS if w in low)
-    s_score = sum(1 for w in BEARISH_WORDS if w in low)
-    if b_score > s_score:
-        return "🟢 Bullish"
-    elif s_score > b_score:
-        return "🔴 Bearish"
-    return "⚪ Neutral"
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_stock_news(symbol_name, days_window=3):
+def fetch_index_oi_sr(fyers, index_symbol, strike_count=12):
     try:
-        query = urllib.parse.quote(f"{symbol_name} NSE stock news when:{days_window}d -upstox -groww -angelone")
+        res = fyers.optionchain(data={"symbol": index_symbol, "strikecount": strike_count, "timestamp": ""})
+        if res.get("s") != "ok" or "data" not in res:
+            return None, f"API Error: {res.get('message', res)}"
+        options_chain = res["data"].get("optionsChain", [])
+        if not options_chain:
+            return None, "Option chain data उपलब्ध नाही."
+        spot_ltp = None
+        strikes = {}
+        for row in options_chain:
+            opt = str(row.get("option_type", "")).upper()
+            k = row.get("strike_price")
+            if opt == "" or k in (-1, 0, None):
+                if row.get("ltp"):
+                    spot_ltp = float(row["ltp"])
+                continue
+            k = float(k)
+            strikes.setdefault(k, {"Strike": k, "CE_OI": 0, "CE_Chg_OI": 0, "PE_OI": 0, "PE_Chg_OI": 0})
+            if opt == "CE":
+                strikes[k]["CE_OI"] = int(row.get("oi", 0) or 0)
+                strikes[k]["CE_Chg_OI"] = int(row.get("oich", 0) or 0)
+            elif opt == "PE":
+                strikes[k]["PE_OI"] = int(row.get("oi", 0) or 0)
+                strikes[k]["PE_Chg_OI"] = int(row.get("oich", 0) or 0)
+        df_oc = pd.DataFrame(sorted(strikes.values(), key=lambda x: x["Strike"]))
+        if df_oc.empty:
+            return None, "Strike data रिकामा आहे."
+        spot_ltp = spot_ltp or float(df_oc["Strike"].median())
+        ce_pos = df_oc[df_oc["CE_Chg_OI"] > 0]
+        pe_pos = df_oc[df_oc["PE_Chg_OI"] > 0]
+        res_row = ce_pos.loc[ce_pos["CE_Chg_OI"].idxmax()] if not ce_pos.empty else df_oc.loc[df_oc["CE_OI"].idxmax()]
+        sup_row = pe_pos.loc[pe_pos["PE_Chg_OI"].idxmax()] if not pe_pos.empty else df_oc.loc[df_oc["PE_OI"].idxmax()]
+        ce_sum = int(df_oc["CE_Chg_OI"].sum())
+        pe_sum = int(df_oc["PE_Chg_OI"].sum())
+        pcr = round(pe_sum / ce_sum, 2) if ce_sum != 0 else 0.0
+        bias = "🟢 Bullish" if pe_sum > ce_sum * 1.15 else ("🔴 Bearish" if ce_sum > pe_sum * 1.15 else "🟡 Sideways")
+        return {
+            "spot": round(spot_ltp, 2),
+            "res1": int(res_row["Strike"]),
+            "res1_chg": int(res_row["CE_Chg_OI"]),
+            "sup1": int(sup_row["Strike"]),
+            "sup1_chg": int(sup_row["PE_Chg_OI"]),
+            "ce_sum": ce_sum,
+            "pe_sum": pe_sum,
+            "pcr": pcr,
+            "bias": bias,
+            "df_oc": df_oc,
+        }, None
+    except Exception as e:
+        return None, str(e)
+
+
+def run_index_15m_cycle(fyers, tg_token, tg_chat_id, ntfy_topic, ema_fast=20, ema_slow=50, vol_mult=1.5, lookback=20, send_push=True):
+    now_ist = datetime.now(IST)
+    slot_key = now_ist.strftime("%Y-%m-%d_%H_") + f"{(now_ist.minute // 15) * 15:02d}"
+    state = load_alert_state()
+    sent_set = set(state.get("sent_keys", []))
+
+    indices = [("NIFTY 50", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]
+    results = []
+    tg_lines = [f"<b>📊 15m Live Market Update ({now_ist.strftime('%d-%b %H:%M IST')})</b>"]
+
+    for label, sym in indices:
+        oi, err = fetch_index_oi_sr(fyers, sym)
+        df_15 = get_candles(fyers, sym, "15", 10)
+        ta_info = {}
+        if not df_15.empty:
+            d_ind = compute_smf_mtf_indicator(df_15, ema_fast, ema_slow, vol_mult, lookback)
+            if not d_ind.empty:
+                ta_info = analyze_technical_chart_1d(d_ind)
+                ta_info["BR_Signal"] = "🚀 BR" if bool(d_ind["br_signal"].iloc[-1]) else "—"
+        results.append({"label": label, "oi": oi, "err": err, "ta": ta_info})
+        if oi:
+            tg_lines.append(
+                f"\n<b>{label}</b>: {oi['spot']} ({oi['bias']})\n"
+                f"OI Sup: {oi['sup1']} | OI Res: {oi['res1']} | PCR: {oi['pcr']}\n"
+                f"SMF: {ta_info.get('Trend', '-')} | {ta_info.get('Candle_Pattern', '-')} | RSI: {ta_info.get('RSI', '-')}"
+            )
+
+    if send_push and len(tg_lines) > 1:
+        dedup_key = f"IDX15M|{slot_key}"
+        full_msg = "\n".join(tg_lines)
+        dispatch_unique_notification(
+            dedup_key=dedup_key,
+            tg_token=tg_token,
+            tg_chat_id=tg_chat_id,
+            ntfy_topic=ntfy_topic,
+            tg_html=full_msg,
+            push_title=f"15m Nifty/BankNifty Update ({now_ist.strftime('%H:%M')})",
+            push_body="NIFTY & BANKNIFTY OI + SMF Technical Analysis तयार.",
+            alert_row={"time": now_ist.strftime("%I:%M %p"), "type": "15m Index", "detail": "NIFTY & BANKNIFTY Live Update"},
+            sent_set=sent_set,
+            state=state,
+        )
+        state["sent_keys"] = list(sent_set)
+        state["last_bg_run"] = now_ist.strftime("%d-%b %I:%M:%S %p IST")
+        save_alert_state(state)
+
+    return results
+
+
+# ==============================================================================
+# NEWS HELPER (TAB 4 — POST-MARKET IMPORTANT STOCK NEWS)
+# ==============================================================================
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_stock_news(symbol_name, days_window=2):
+    try:
+        query = urllib.parse.quote(f"{symbol_name} stock news when:{days_window}d -upstox -groww -angelone")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
         resp = requests.get(url, timeout=6)
         if resp.status_code != 200:
             return []
         root = ET.fromstring(resp.content)
-        cutoff_dt = datetime.now(IST) - timedelta(days=days_window)
+        now_ist = datetime.now(IST)
+        cutoff = now_ist - timedelta(days=days_window)
         out = []
         for item in root.findall(".//item")[:8]:
-            raw_title = item.find("title").text if item.find("title") is not None else ""
-            rss_link = item.find("link").text if item.find("link") is not None else ""
+            title = item.find("title").text if item.find("title") is not None else ""
+            link = item.find("link").text if item.find("link") is not None else ""
             pub_raw = item.find("pubDate").text if item.find("pubDate") is not None else ""
             src_el = item.find("source")
-            src_name = src_el.text.strip() if (src_el is not None and src_el.text) else ""
-            if not raw_title:
+            src = src_el.text.strip() if (src_el is not None and src_el.text) else ""
+            if not title or any(b in f"{title} {src} {link}".lower() for b in BLOCKED_SOURCES):
                 continue
-            if any(b in f"{raw_title} {src_name} {rss_link}".lower() for b in BLOCKED_SOURCES):
-                continue
-            dt_pub = None
+            dt_obj = None
             pub_str = pub_raw
             if pub_raw:
                 try:
-                    dt_pub = parsedate_to_datetime(pub_raw).astimezone(IST)
-                    if dt_pub < cutoff_dt:
+                    dt_obj = parsedate_to_datetime(pub_raw).astimezone(IST)
+                    if dt_obj < cutoff:
                         continue
-                    pub_str = dt_pub.strftime("%d-%b %I:%M %p")
+                    pub_str = dt_obj.strftime("%d-%b %I:%M %p")
                 except Exception:
                     pass
-            # Impact scoring
-            tl = raw_title.lower()
-            score = 1
-            cats = []
-            for cat, (kws, wt) in HIGH_IMPACT_KEYWORDS.items():
-                if any(k in tl for k in kws):
-                    score += wt
-                    cats.append(cat)
+            low = title.lower()
+            b_sc = sum(1 for w in BULLISH_WORDS if w in low)
+            s_sc = sum(1 for w in BEARISH_WORDS if w in low)
+            sent = "🟢 Bullish" if b_sc > s_sc else ("🔴 Bearish" if s_sc > b_sc else "⚪ Neutral")
+            cat_score, cats = 1, []
+            for cname, (kws, wt) in HIGH_IMPACT_KEYWORDS.items():
+                if any(k in low for k in kws):
+                    cats.append(cname)
+                    cat_score += wt
             out.append({
-                "title": raw_title,
-                "source": src_name,
-                "link": rss_link,
-                "published": pub_str,
-                "dt_obj": dt_pub,
-                "sentiment": classify_headline_sentiment(raw_title),
-                "impact_score": score,
-                "catalyst": ", ".join(cats) if cats else "General",
-                "post_market": bool(dt_pub and dt_pub.time() >= dt_time(15, 30)),
+                "title": title, "source": src, "link": link,
+                "published": pub_str, "dt_obj": dt_obj,
+                "sentiment": sent, "score": cat_score,
+                "catalyst": ", ".join(cats) if cats else "General Update",
             })
         return out
     except Exception:
@@ -685,7 +624,41 @@ def fetch_stock_news(symbol_name, days_window=3):
 
 
 # ==============================================================================
-# 1) FYERS LOGIN & TELEGRAM NOTIFICATION SETTINGS (SAME AS BEFORE)
+# BACKGROUND 15-MIN WORKER FOR LIVE MARKET (NIFTY & BANKNIFTY ONCE PER 15m)
+# ==============================================================================
+def _bg_15m_worker():
+    while True:
+        try:
+            now_ist = datetime.now(IST)
+            cfg = load_store()
+            today_d = now_ist.strftime("%Y-%m-%d")
+            token_ok = bool(cfg.get("access_token")) and cfg.get("token_date") == today_d
+            in_market = (now_ist.weekday() < 5) and (dt_time(9, 15) <= now_ist.time() <= dt_time(15, 30))
+            if cfg.get("bg_worker_enabled", True) and token_ok and in_market:
+                fyers_bg = fyersModel.FyersModel(client_id=cfg["client_id"].strip(), is_async=False, token=cfg["access_token"].strip(), log_path="")
+                run_index_15m_cycle(
+                    fyers_bg,
+                    cfg.get("telegram_bot_token", ""),
+                    cfg.get("telegram_chat_id", ""),
+                    cfg.get("ntfy_topic", ""),
+                    send_push=True,
+                )
+        except Exception:
+            pass
+        now_sec = datetime.now(IST)
+        sleep_s = 900 - ((now_sec.minute % 15) * 60 + now_sec.second) + 5
+        time.sleep(max(sleep_s, 30))
+
+
+@st.cache_resource
+def start_bg_worker():
+    t = threading.Thread(target=_bg_15m_worker, daemon=True)
+    t.start()
+    return True
+
+
+# ==============================================================================
+# UI HEADER: FYERS LOGIN + TELEGRAM SETTINGS (SAME AS BEFORE)
 # ==============================================================================
 store = load_store()
 today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -700,24 +673,17 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
     client_id = st.text_input("Fyers App ID (Client ID)", value=store["client_id"], type="password")
     secret_key = st.text_input("Fyers Secret Key", value=store["secret_key"], type="password")
     redirect_uri = st.text_input("Redirect URI", value=store["redirect_uri"] or DEFAULT_REDIRECT_URI)
-
     if st.button("💾 API माहिती सेव्ह करा"):
-        save_store(
-            client_id, secret_key, redirect_uri, store["access_token"], store["token_date"],
-            store.get("telegram_bot_token", ""), store.get("telegram_chat_id", ""),
-            store.get("ntfy_topic", ""), store.get("bg_worker_enabled", True),
-        )
+        save_store(client_id, secret_key, redirect_uri, store["access_token"], store["token_date"],
+                   store["telegram_bot_token"], store["telegram_chat_id"], store["ntfy_topic"], store["bg_worker_enabled"])
         st.success("API माहिती सेव्ह झाली!")
         st.rerun()
 
     if client_id.strip() and secret_key.strip():
         try:
             session = fyersModel.SessionModel(
-                client_id=client_id.strip(),
-                secret_key=secret_key.strip(),
-                redirect_uri=redirect_uri.strip(),
-                response_type="code",
-                grant_type="authorization_code",
+                client_id=client_id.strip(), secret_key=secret_key.strip(),
+                redirect_uri=redirect_uri.strip(), response_type="code", grant_type="authorization_code"
             )
             login_url = session.generate_authcode()
             st.markdown(f"### 👉 [पायरी १: येथे क्लिक करून Fyers मध्ये लॉगिन करा]({login_url})")
@@ -730,444 +696,363 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=not is_t
                     res = session.generate_token()
                     new_token = res.get("access_token", "")
                     if new_token:
-                        save_store(
-                            client_id, secret_key, redirect_uri, new_token, today_str,
-                            store.get("telegram_bot_token", ""), store.get("telegram_chat_id", ""),
-                            store.get("ntfy_topic", ""), store.get("bg_worker_enabled", True),
-                        )
+                        save_store(client_id, secret_key, redirect_uri, new_token, today_str,
+                                   store["telegram_bot_token"], store["telegram_chat_id"], store["ntfy_topic"], store["bg_worker_enabled"])
                         st.success("🎉 Access Token यशस्वीरित्या सेव्ह झाला!")
                         st.rerun()
                     else:
                         st.error(f"टोकन मिळाला नाही: {res}")
         except Exception as e:
-            st.error(f"लॉगिन एरर: {e}")
+            st.error(f"लॉगिन लिंक एरर: {e}")
 
 with st.expander("📲 Telegram & Mobile Notification Settings", expanded=False):
     tg_token_in = st.text_input("Telegram Bot Token", value=store.get("telegram_bot_token", ""), type="password")
     tg_chat_in = st.text_input("Telegram Chat ID", value=store.get("telegram_chat_id", ""))
     ntfy_topic_in = st.text_input("Mobile Notification Topic (ntfy.sh)", value=store.get("ntfy_topic", ""))
-    bg_worker_in = st.checkbox("🤖 दर १५ मिनिटांनी Nifty/BankNifty ऑटो-अलर्ट सुरू ठेवा", value=bool(store.get("bg_worker_enabled", True)))
-    col_n1, col_n2 = st.columns(2)
-    with col_n1:
+    bg_on_in = st.checkbox("🤖 दर १५ मिनिटांनी Live Market (Nifty & BankNifty) ऑटो-नोटिफिकेशन चालू ठेवा", value=bool(store.get("bg_worker_enabled", True)))
+    c_n1, c_n2 = st.columns(2)
+    with c_n1:
         if st.button("💾 Notification सेटिंग्ज सेव्ह करा"):
-            save_store(
-                store["client_id"], store["secret_key"], store["redirect_uri"],
-                store["access_token"], store["token_date"],
-                tg_token_in, tg_chat_in, ntfy_topic_in, bg_worker_in,
-            )
-            st.success("Notification सेटिंग्ज सेव्ह झाली!")
+            save_store(store["client_id"], store["secret_key"], store["redirect_uri"],
+                       store["access_token"], store["token_date"], tg_token_in, tg_chat_in, ntfy_topic_in, bg_on_in)
+            st.success("सेव्ह झाले!")
             st.rerun()
-    with col_n2:
+    with c_n2:
         if st.button("🔔 Test Notification पाठवा"):
-            ok_tg, msg_tg = send_telegram_alert(tg_token_in, tg_chat_in, "🔔 <b>Bharat Market</b>: Telegram Test यशस्वी!")
-            ok_pu, msg_pu = send_mobile_push_alert(ntfy_topic_in, "Bharat Market", "मोबाईल नोटिफिकेशन टेस्ट यशस्वी!")
-            st.info(f"Telegram: {'✅ ' + msg_tg if ok_tg else '⚠️ ' + msg_tg} | Push: {'✅ ' + msg_pu if ok_pu else '⚠️ ' + msg_pu}")
+            ok_tg, m_tg = send_telegram_alert(tg_token_in, tg_chat_in, "🔔 <b>Bharat Market</b>: Telegram Alert Test यशस्वी!")
+            ok_pu, m_pu = send_mobile_push_alert(ntfy_topic_in, "Bharat Market", "मोबाईल नोटिफिकेशन टेस्ट यशस्वी!")
+            st.info(f"Telegram: {'✅' if ok_tg else '⚠️'} {m_tg} | Push: {'✅' if ok_pu else '⚠️'} {m_pu}")
 
 start_bg_worker()
 
 # ==============================================================================
-# 2) GLOBAL MARKET PERFORMANCE (ALWAYS VISIBLE BEFORE TABS)
+# GLOBAL MARKETS OVERVIEW (SHOWN BEFORE TABS AS A LIST/TABLE)
 # ==============================================================================
-st.markdown("### 🌍 Global Market Performance")
-gm_data = fetch_global_market_performance()
-if gm_data:
-    cols_gm = st.columns(min(len(gm_data), 5))
-    for idx_g, g in enumerate(gm_data):
-        with cols_gm[idx_g % 5]:
-            st.metric(label=g["Market"], value=f"{g['Price']:,.2f}", delta=f"{g['Chg_%']:+}%")
-else:
-    st.caption("Global market डेटा सध्या उपलब्ध नाही.")
+st.markdown("### 🌍 ग्लोबल मार्केट परफॉर्मन्स (टॅब उघडण्यापूर्वी)")
+df_global = fetch_global_markets_snapshot()
+st.dataframe(df_global, use_container_width=True, hide_index=True)
 
-st.divider()
-
-# Load universes: Nifty 500 excluding F&O
+# Load universes: Nifty 500 EXCLUDING FnO
 fno_list = load_stock_universe("fno_stocks.csv")
 n500_csv = "nifty500_stocks.csv" if os.path.exists("nifty500_stocks.csv") else "ind_nifty500list.csv"
-n500_full = load_stock_universe(n500_csv)
-fno_syms_set = {it[1] for it in fno_list}
-n500_non_fno = [it for it in n500_full if it[1] not in fno_syms_set]
+n500_list = load_stock_universe(n500_csv)
+fno_symbols_set = {x[1] for x in fno_list}
+n500_ex_fno_list = [x for x in n500_list if x[1] not in fno_symbols_set]
+st.caption(f"Nifty 500: **{len(n500_list)}** | FnO वगळलेले (Cash Nifty 500): **{len(n500_ex_fno_list)}** | शेवटचा 15m अपडेट: **{load_alert_state().get('last_bg_run') or 'प्रतीक्षेत'}**")
 
-st.caption(f"Nifty 500 (एकूण): **{len(n500_full)}** | F&O वगळून Nifty 500: **{len(n500_non_fno)}**")
+# Common SMF + MTF Indicator Parameters (matching photo script)
+with st.expander("⚙️ SMF + MTF Order Block Indicator Parameters (20, 50, 1.5, 20)", expanded=False):
+    ip1, ip2, ip3, ip4 = st.columns(4)
+    with ip1:
+        SMF_FAST = st.number_input("Fast EMA", 5, 50, 20, 1)
+    with ip2:
+        SMF_SLOW = st.number_input("Slow EMA", 10, 200, 50, 1)
+    with ip3:
+        SMF_VOL_MULT = st.number_input("Volume Spike (x)", 1.0, 4.0, 1.5, 0.1)
+    with ip4:
+        SMF_LOOKBACK = st.number_input("Breakout Lookback", 5, 60, 20, 1)
 
 # ==============================================================================
-# 3) VERTICAL TABS (4 CLEAN TABS AS REQUESTED)
+# VERTICAL TABS (4 TABS AS REQUESTED)
 # ==============================================================================
 TAB_OPTIONS = [
-    "1️⃣ Nifty & BankNifty (15m Live Analysis + 1 Alert/15m)",
-    "2️⃣ Nifty 500 Non-F&O Bullish Screener (Swing 2–3 Weeks + Intraday Tag + Bottom Entry)",
-    "3️⃣ Today's 2%–10% Bullish Nifty 500 → Tomorrow Continuation?",
-    "4️⃣ Post-Market Important Stock News",
+    "1️⃣ Nifty & BankNifty (दर 15 मिनिट Live Analysis + Notification)",
+    "2️⃣ Nifty 500 (FnO वगळून) — 2-3 आठवडे Bullish Swing + Bottom Entry",
+    "3️⃣ आज 2%–10% Bullish Nifty 500 → उद्या Continue Bullish?",
+    "4️⃣ मार्केट बंद झाल्यानंतरच्या महत्त्वाच्या बातम्या (Post-Market News)",
 ]
+selected_tab = st.radio("विभाग निवडा:", TAB_OPTIONS, index=0, label_visibility="collapsed", key="nav_main")
 
-selected_tab = st.radio(
-    "विभाग निवडा:",
-    TAB_OPTIONS,
-    index=0,
-    label_visibility="collapsed",
-    key="main_nav_v3",
-)
 
-# ------------------------------------------------------------------------------
-# TAB 1: NIFTY & BANKNIFTY (15m SMF + MTF ANALYSIS, 1 ALERT PER 15m)
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# TAB 1: NIFTY & BANKNIFTY (15-MIN LIVE ANALYSIS + SINGLE NOTIFICATION PER 15M)
+# ==============================================================================
 if selected_tab == TAB_OPTIONS[0]:
-    st.subheader("📈 टॅब १: Nifty 50 & BankNifty — 15m Live Analysis (दर १५ मिनिटांनी १ अलर्ट)")
-    st.caption("SMF + MTF Order Block Approx (20, 50, 1.5, 20) लॉजिकवर दर १५ मिनिटांनी विश्लेषण करून Telegram वर फक्त एकदाच अलर्ट पाठवला जातो.")
-
-    c_t1a, c_t1b = st.columns([2, 1])
-    with c_t1a:
-        auto_15m = st.toggle("🔄 दर १५ मिनिटांनी ऑटो-अपडेट सुरू ठेवा", value=True)
-    with c_t1b:
-        send_now_btn = st.button("⚡ आताच अपडेट + अलर्ट पाठवा", use_container_width=True)
+    st.subheader("📈 टॅब १: Nifty 50 & BankNifty — दर 15 मिनिटांनी Live Analysis")
+    c_i1, c_i2, c_i3 = st.columns([2, 1, 1])
+    with c_i1:
+        auto_15m = st.toggle("🔄 दर १५ मिनिटांनी Live Market स्कॅन चालू ठेवा", value=True)
+    with c_i2:
+        send_idx_tg = st.checkbox("📲 दर 15m नंतर एकदाच Telegram पाठवा", value=True)
+    with c_i3:
+        btn_idx_now = st.button("⚡ आताच तपासा", use_container_width=True)
 
     @st.fragment(run_every=900 if auto_15m else None)
-    def render_tab1_indices():
-        cur_st = load_store()
-        tok = cur_st.get("access_token", "").strip()
-        cid = cur_st.get("client_id", "").strip()
-        if not tok or not cid:
-            st.warning("⚠️ कृपया वर जाऊन Fyers Access Token जनरेट करा.")
+    def render_tab1():
+        cfg = load_store()
+        if not cfg.get("access_token") or not cfg.get("client_id"):
+            st.warning("कृपया वर जाऊन Fyers Access Token जनरेट करा.")
             return
-
-        fyers = fyersModel.FyersModel(client_id=cid, is_async=False, token=tok, log_path="")
-        alert_st = load_alert_state()
-        sent_set = set(alert_st.get("sent_keys", []))
-        now_ist = datetime.now(IST)
-        slot_key = now_ist.strftime("%Y-%m-%d_%H") + f"_{now_ist.minute // 15}"
-
-        rows = []
+        fyers_i = fyersModel.FyersModel(client_id=cfg["client_id"].strip(), is_async=False, token=cfg["access_token"].strip(), log_path="")
+        res_list = run_index_15m_cycle(
+            fyers_i, cfg.get("telegram_bot_token", ""), cfg.get("telegram_chat_id", ""), cfg.get("ntfy_topic", ""),
+            ema_fast=int(SMF_FAST), ema_slow=int(SMF_SLOW), vol_mult=float(SMF_VOL_MULT), lookback=int(SMF_LOOKBACK),
+            send_push=bool(send_idx_tg),
+        )
         cols = st.columns(2)
-        for i, (label, sym) in enumerate([("NIFTY 50", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]):
-            res = analyze_index_15m_smf(fyers, label, sym)
-            with cols[i]:
-                st.markdown(f"### {label}")
-                if not res:
-                    st.info("डेटा उपलब्ध नाही.")
-                    continue
-                st.metric("Spot LTP", f"{res['Spot']:,.2f}", res["Signal"])
-                st.caption(
-                    f"15m Candle: **{res['Candle_15m']}** | EMA 20/50: **{res['EMA_20']} / {res['EMA_50']}** | Vol: **{res['Vol_x']}x**"
-                )
-                st.caption(f"OI Support: **{res['OI_Support']}** | OI Resistance: **{res['OI_Resistance']}**")
-                rows.append(res)
-
-                dedup_key = f"IDX15M|{label}|{slot_key}"
-                if send_now_btn or (now_ist.weekday() < 5 and dt_time(9, 15) <= now_ist.time() <= dt_time(15, 30)):
-                    tg_html = (
-                        f"<b>📊 15m Live Analysis: {res['Index']}</b>\n"
-                        f"Time: {res['Candle_15m']} | Spot: <b>{res['Spot']}</b>\n"
-                        f"Signal: <b>{res['Signal']}</b>\n"
-                        f"EMA 20/50: {res['EMA_20']} / {res['EMA_50']} | Vol: {res['Vol_x']}x\n"
-                        f"OI S/R: {res['OI_Support']} / {res['OI_Resistance']}"
+        for col, item in zip(cols, res_list):
+            with col:
+                st.markdown(f"### {item['label']}")
+                oi = item["oi"]
+                if oi:
+                    st.metric("Spot LTP", f"{oi['spot']:,.2f}", oi["bias"])
+                    st.success(f"🟢 OI Support: **{oi['sup1']:,}** (PE Chg: {oi['sup1_chg']:+,})")
+                    st.error(f"🔴 OI Resistance: **{oi['res1']:,}** (CE Chg: {oi['res1_chg']:+,})")
+                    st.caption(f"Chg OI PCR: **{oi['pcr']}**")
+                else:
+                    st.error(item["err"] or "OI डेटा उपलब्ध नाही.")
+                ta = item["ta"]
+                if ta:
+                    st.markdown(
+                        f"**Technical Chart (SMF 15m):** {ta.get('Trend')} | **{ta.get('Candle_Pattern')}** | "
+                        f"Signal: **{ta.get('BR_Signal')}**  \n"
+                        f"RSI: **{ta.get('RSI')}** | Vol: **{ta.get('Vol_x')}x** | "
+                        f"OB Sup: **{ta.get('Support_OB')}** | Res: **{ta.get('Resistance')}** | SL: **{ta.get('Stop_Loss')}** | T1: **{ta.get('Target_1')}**"
                     )
-                    dispatch_unique_notification(
-                        dedup_key,
-                        cur_st.get("telegram_bot_token", ""),
-                        cur_st.get("telegram_chat_id", ""),
-                        cur_st.get("ntfy_topic", ""),
-                        tg_html,
-                        f"{res['Index']} 15m: {res['Signal']}",
-                        f"Spot {res['Spot']} | OI S/R {res['OI_Support']}/{res['OI_Resistance']}",
-                        {"time": now_ist.strftime("%I:%M %p"), "stock": res["Index"], "signal": res["Signal"], "ltp": res["Spot"]},
-                        sent_set,
-                        alert_st,
-                    )
+    render_tab1()
 
-        alert_st["sent_keys"] = list(sent_set)
-        save_alert_state(alert_st)
-        if rows:
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-    render_tab1_indices()
-
-# ------------------------------------------------------------------------------
-# TAB 2: NIFTY 500 (EXCL. F&O) BULLISH SCREENER (SINGLE TABLE)
-# Shows Swing/Intraday tag + Bottom Entry detection in the same list
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# TAB 2: NIFTY 500 (EXCLUDING FnO) — 2-3 WEEK BULLISH SWING + BOTTOM ENTRY
+# ==============================================================================
 elif selected_tab == TAB_OPTIONS[1]:
-    st.subheader("🚀 टॅब २: Nifty 500 (F&O वगळून) — 2–3 आठवड्यांसाठी Bullish यादी")
+    st.subheader("🚀 टॅब २: Nifty 500 (FnO वगळून) — 2–3 आठवड्यात फक्त Bullish होणारे स्टॉक्स")
     st.caption(
-        "SMF + MTF Order Block Approx (20, 50, 1.5, 20) वापरून फक्त **Bullish** स्टॉक्स. "
-        "एकाच यादीत **Swing / Intraday योग्य प्रकार** आणि **Bottom Entry** दाखवली आहे."
+        "एकाच यादीत प्रत्येक स्टॉकसाठी **Swing / Intraday योग्य प्रकार**, **Bottom Entry डिटेक्शन**, "
+        "आणि **SMF + MTF Order Block Technical Chart ॲनालिसिस** दाखवले आहे."
     )
 
-    c_s1, c_s2, c_s3 = st.columns(3)
-    with c_s1:
-        s_vol_mult = st.slider("Volume Spike (x)", 1.0, 3.0, 1.3, 0.1, key="t2_vol")
-    with c_s2:
-        s_cap = st.slider("किती Non-F&O स्टॉक्स स्कॅन करायचे? (API Safe)", 20, len(n500_non_fno) or 20, min(60, len(n500_non_fno) or 20), 10, key="t2_cap")
-    with c_s3:
-        s_notify = st.checkbox("📲 नवीन Bottom Entry / BR साठी Telegram अलर्ट पाठवा", value=True, key="t2_tg")
+    if st.button("🚀 सर्व Nifty 500 (FnO वगळून) फास्ट स्कॅन करा", type="primary", use_container_width=True, key="btn_t2_scan"):
+        cfg = load_store()
+        tok, cid = cfg.get("access_token", "").strip(), cfg.get("client_id", "").strip()
+        p_bar = st.progress(0)
+        status_txt = st.empty()
+        rows_t2 = []
 
-    if st.button("🚀 Nifty 500 (Non-F&O) Bullish स्कॅन सुरू करा", type="primary", use_container_width=True):
-        cur_st = load_store()
-        tok = cur_st.get("access_token", "").strip()
-        cid = cur_st.get("client_id", "").strip()
-        fyers = fyersModel.FyersModel(client_id=cid, is_async=False, token=tok, log_path="") if (tok and cid) else None
-
-        pool = n500_non_fno[:s_cap]
-        prog = st.progress(0)
-        stat = st.empty()
-        results = []
-
-        alert_st = load_alert_state()
-        sent_set = set(alert_st.get("sent_keys", []))
-
-        for idx, (f_sym, s_name, sec) in enumerate(pool):
-            prog.progress((idx + 1) / max(len(pool), 1))
-            stat.caption(f"स्कॅन सुरू: {idx + 1}/{len(pool)} — {s_name}")
-            df_d = get_candles(fyers, f_sym, "D", 140) if fyers else pd.DataFrame()
+        def _scan_t2_stock(item):
+            f_sym, s_name, sec = item
+            df_d = fetch_yahoo_daily_fallback(s_name, range_str="6mo")
+            if df_d.empty and tok and cid:
+                fyers_t = fyersModel.FyersModel(client_id=cid, is_async=False, token=tok, log_path="")
+                df_d = get_candles(fyers_t, f_sym, "D", 160)
             if df_d.empty:
-                df_d = _fetch_nse_daily_fallback(s_name, days_back=140)
-            if df_d.empty:
-                continue
-
-            df_ind = compute_smf_mtf_indicator(df_d, ema_fast=20, ema_slow=50, vol_mult=s_vol_mult, lookback=20)
-            if df_ind.empty:
-                continue
-            last = df_ind.iloc[-1]
-            prev = df_ind.iloc[-2]
-            if not bool(last["bull_ribbon"]):
-                continue
-
-            ltp = float(last["close"])
-            day_chg = ((ltp - float(prev["close"])) / max(float(prev["close"]), 1e-9)) * 100.0
-            is_br = bool(last["br_signal"])
-            is_bottom = bool(last["bottom_entry"])
-            near_ob = bool(last["near_ob"])
-
-            if not (is_br or is_bottom or (near_ob and ltp >= float(last["ema_fast"]))):
-                continue
-
-            # Single-list classification: Swing vs Intraday suitability
-            if is_br and float(last["vol_ratio"]) >= 1.6 and day_chg >= 1.5:
-                suitability = "Swing (2–3W) + Intraday"
-            elif is_bottom or near_ob:
-                suitability = "Swing (2–3W)"
-            else:
-                suitability = "Intraday"
-
-            entry_type = "🟢 Bottom Entry" if is_bottom else ("🚀 BR Breakout" if is_br else "📈 Trend Pullback")
-            tv_url = f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(s_name)}"
-
-            results.append({
-                "Stock": s_name,
-                "Sector": sec,
-                "Trade_Type": suitability,
-                "Entry_Signal": entry_type,
-                "Bottom_Entry": "YES" if is_bottom else "No",
-                "LTP": round(ltp, 2),
-                "Day_Chg_%": round(day_chg, 2),
-                "EMA_20": round(float(last["ema_fast"]), 2),
-                "EMA_50": round(float(last["ema_slow"]), 2),
-                "Vol_x": round(float(last["vol_ratio"]), 2),
-                "Chart": tv_url,
-            })
-
-            if s_notify and (is_bottom or is_br):
-                d_key = f"T2|{s_name}|{entry_type}|{today_str}"
-                tg_html = (
-                    f"<b>{entry_type}: {s_name}</b> ({suitability})\n"
-                    f"LTP: <b>₹{round(ltp, 2)}</b> ({round(day_chg, 2):+}%) | Vol: {round(float(last['vol_ratio']), 2)}x\n"
-                    f"<a href='{tv_url}'>Open Chart</a>"
-                )
-                dispatch_unique_notification(
-                    d_key,
-                    cur_st.get("telegram_bot_token", ""),
-                    cur_st.get("telegram_chat_id", ""),
-                    cur_st.get("ntfy_topic", ""),
-                    tg_html,
-                    f"{entry_type}: {s_name}",
-                    f"{suitability} | ₹{round(ltp, 2)}",
-                    {"time": datetime.now(IST).strftime("%I:%M %p"), "stock": s_name, "signal": entry_type, "ltp": round(ltp, 2)},
-                    sent_set,
-                    alert_st,
-                )
-
-        prog.empty()
-        stat.empty()
-        alert_st["sent_keys"] = list(sent_set)
-        save_alert_state(alert_st)
-        results.sort(key=lambda x: (x["Bottom_Entry"] == "YES", x["Vol_x"]), reverse=True)
-        st.session_state["t2_results"] = results
-
-    if "t2_results" in st.session_state:
-        res_list = st.session_state["t2_results"]
-        if res_list:
-            st.success(f"🎯 {len(res_list)} Bullish स्टॉक्स सापडले (Non-F&O Nifty 500):")
-            st.dataframe(
-                pd.DataFrame(res_list),
-                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("सध्याच्या निकषांनुसार कोणताही Bullish स्टॉक आढळला नाही.")
-
-# ------------------------------------------------------------------------------
-# TAB 3: TODAY'S 2%–10% BULLISH NIFTY 500 -> TOMORROW CONTINUATION ANALYSIS
-# ------------------------------------------------------------------------------
-elif selected_tab == TAB_OPTIONS[2]:
-    st.subheader("🔮 टॅब ३: आज 2%–10% Bullish झालेले Nifty 500 स्टॉक्स → उद्या Continue होतील का?")
-    st.caption("SMF + MTF (20/50 EMA Ribbon, Close Near Day High, Volume Surge, BR Breakout) वापरून उद्याच्या सातत्याची शक्यता दाखवते.")
-
-    c3_1, c3_2 = st.columns(2)
-    with c3_1:
-        t3_range = st.slider("आजची Bullish मूव्ह रेंज (%)", 1.0, 15.0, (2.0, 10.0), 0.5, key="t3_rng")
-    with c3_2:
-        t3_max = st.slider("कमाल किती स्टॉक्स तपासायचे? (API Safe)", 5, 25, 12, 1, key="t3_max")
-
-    if st.button("🔮 उद्या Continue Bullish होणारे स्टॉक्स तपासा", type="primary", use_container_width=True):
-        cur_st = load_store()
-        tok = cur_st.get("access_token", "").strip()
-        cid = cur_st.get("client_id", "").strip()
-        fyers = fyersModel.FyersModel(client_id=cid, is_async=False, token=tok, log_path="") if (tok and cid) else None
-
-        n500_syms = {it[1] for it in n500_full}
-        gainers = _fetch_nse_n500_gainers(min_pct=t3_range[0], max_pct=t3_range[1], allowed_short_set=n500_syms)[:t3_max]
-        out_rows = []
-        prog = st.progress(0)
-        stat = st.empty()
-
-        for i, g in enumerate(gainers):
-            prog.progress((i + 1) / max(len(gainers), 1))
-            s_name = g["Symbol"]
-            stat.caption(f"तपासत आहे: {i + 1}/{len(gainers)} — {s_name}")
-            df_d = get_candles(fyers, g["Fyers_Sym"], "D", 140) if fyers else pd.DataFrame()
-            if df_d.empty:
-                df_d = _fetch_nse_daily_fallback(s_name, days_back=140)
-            if df_d.empty:
-                continue
-
-            df_ind = compute_smf_mtf_indicator(df_d, ema_fast=20, ema_slow=50, vol_mult=1.5, lookback=20)
-            if df_ind.empty:
-                continue
-            last = df_ind.iloc[-1]
-            rng = float(last["high"]) - float(last["low"])
-            close_pos = (float(last["close"]) - float(last["low"])) / rng if rng > 0 else 0.5
-            vol_r = float(last["vol_ratio"])
-            bull_ribbon = bool(last["bull_ribbon"])
-            br_sig = bool(last["br_signal"])
-
-            score = 0
-            reasons = []
-            if bull_ribbon:
-                score += 30
-                reasons.append("Bull Ribbon (20>50)")
-            if br_sig:
-                score += 25
-                reasons.append("BR Breakout")
-            if close_pos >= 0.70:
-                score += 25
-                reasons.append("Strong Close near High")
-            if vol_r >= 1.5:
-                score += 20
-                reasons.append(f"Vol {round(vol_r, 2)}x")
-
-            if score >= 70:
-                verdict = "🟢 Continue Bullish (उच्च शक्यता)"
-            elif score >= 45:
-                verdict = "🟡 Watch / Pullback वर Entry"
-            else:
-                verdict = "🔴 Profit Booking शक्यता"
-
-            out_rows.append({
-                "Stock": s_name,
-                "Today_Chg_%": g["Day_Chg_%"],
-                "LTP": round(float(last["close"]), 2),
-                "Continuation_Score": f"{score}%",
-                "Tomorrow_View": verdict,
-                "Vol_x": round(vol_r, 2),
-                "Close_Pos_%": round(close_pos * 100, 1),
-                "Reasons": " | ".join(reasons) if reasons else "Weak Follow-through",
-                "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(s_name)}",
-            })
-
-        prog.empty()
-        stat.empty()
-        out_rows.sort(key=lambda x: int(x["Continuation_Score"].replace("%", "")), reverse=True)
-        st.session_state["t3_results"] = out_rows
-
-    if "t3_results" in st.session_state:
-        rows_t3 = st.session_state["t3_results"]
-        if rows_t3:
-            st.success(f"✅ {len(rows_t3)} आजच्या 2%–10% Bullish स्टॉक्सचे उद्यासाठी विश्लेषण:")
-            st.dataframe(
-                pd.DataFrame(rows_t3),
-                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("सध्या 2%–10% रेंजमधील Nifty 500 Bullish स्टॉक्स मिळाले नाहीत.")
-
-# ------------------------------------------------------------------------------
-# TAB 4: POST-MARKET IMPORTANT STOCK NEWS
-# ------------------------------------------------------------------------------
-elif selected_tab == TAB_OPTIONS[3]:
-    st.subheader("📰 टॅब ४: मार्केट बंद झाल्यानंतरच्या महत्त्वाच्या स्टॉक बातम्या (Post-Market News)")
-    st.caption("प्रत्येक दिवशी मार्केट बंद झाल्यानंतर (3:30 PM नंतर) आलेल्या आणि पुढच्या दिवसावर परिणाम करू शकणाऱ्या बातम्या.")
-
-    n_c1, n_c2 = st.columns(2)
-    with n_c1:
-        n_limit = st.slider("किती Nifty 500 स्टॉक्सच्या बातम्या तपासायच्या?", 20, 150, 50, 10, key="t4_lim")
-    with n_c2:
-        only_post = st.checkbox("फक्त 3:30 PM नंतरच्या बातम्या दाखवा (Post-Market)", value=False, key="t4_post")
-
-    if st.button("📰 महत्त्वाच्या बातम्या शोधा", type="primary", use_container_width=True):
-        target = n500_full[:n_limit]
-        hits = []
-        prog = st.progress(0)
-        stat = st.empty()
-
-        def _fetch_one(it):
-            _, s_name, sec = it
-            items = fetch_stock_news(s_name, days_window=3)
-            if only_post:
-                items = [x for x in items if x["post_market"]]
-            if not items:
                 return None
-            top = sorted(items, key=lambda x: x["impact_score"], reverse=True)[0]
-            if top["impact_score"] < 2:
+            d_ind = compute_smf_mtf_indicator(df_d, int(SMF_FAST), int(SMF_SLOW), float(SMF_VOL_MULT), int(SMF_LOOKBACK))
+            if d_ind.empty:
+                return None
+            last = d_ind.iloc[-1]
+            # Only Bullish candidates (Ribbon Bullish OR Bottom Entry recovery)
+            if not (bool(last["bull_ribbon"]) or bool(last["bottom_entry"])):
+                return None
+            if float(last["close"]) <= float(last["ema_slow"]) * 0.97:
+                return None
+            ta = analyze_technical_chart_1d(d_ind)
+            is_bottom = bool(last["bottom_entry"])
+            is_br = bool(last["br_signal"])
+            trade_type = "📈 Swing (2–3W)" if (bool(last["bull_ribbon"]) and not is_br) else ("⚡ Intraday + Swing" if is_br else "📈 Swing (Bottom)")
+            entry_tag = "🟢 Bottom Entry" if is_bottom else ("🚀 BR Breakout" if is_br else "🟡 Trend Pullback")
+            score = (35 if is_bottom else 0) + (30 if is_br else 0) + (20 if bool(last["bull_ribbon"]) else 0) + (15 if float(last["vol_ratio"]) >= 1.2 else 0)
+            if score < 35:
                 return None
             return {
+                "Score": score,
                 "Stock": s_name,
                 "Sector": sec,
-                "Impact": top["impact_score"],
-                "Sentiment": top["sentiment"],
-                "Catalyst": top["catalyst"],
-                "Published_IST": top["published"],
-                "Headline": top["title"],
-                "Source": top["source"],
-                "Link": top["link"],
+                "Trade_Type": trade_type,
+                "Entry_Signal": entry_tag,
+                "LTP": round(float(last["close"]), 2),
+                "Candle_Pattern": ta["Candle_Pattern"],
+                "Trend": ta["Trend"],
+                "RSI": ta["RSI"],
+                "Vol_x": ta["Vol_x"],
+                "OB_Support": ta["Support_OB"],
+                "Stop_Loss": ta["Stop_Loss"],
+                "Target_1": ta["Target_1"],
+                "Target_2": ta["Target_2"],
+                "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(s_name)}",
             }
 
-        with ThreadPoolExecutor(max_workers=10) as ex:
-            futs = [ex.submit(_fetch_one, it) for it in target]
-            done = 0
-            for f in as_completed(futs):
-                done += 1
-                if done % 5 == 0 or done == len(target):
-                    prog.progress(done / len(target))
-                    stat.caption(f"बातम्या तपासत आहे: {done}/{len(target)}")
-                r = f.result()
-                if r:
-                    hits.append(r)
+        total_u = len(n500_ex_fno_list)
+        with ThreadPoolExecutor(max_workers=20) as ex:
+            futs = [ex.submit(_scan_t2_stock, it) for it in n500_ex_fno_list]
+            for i, f in enumerate(as_completed(futs), 1):
+                if i % 15 == 0 or i == total_u:
+                    p_bar.progress(i / max(total_u, 1))
+                    status_txt.caption(f"⚡ स्कॅन सुरू: {i}/{total_u} Nifty 500 (Non-FnO) स्टॉक्स...")
+                res = f.result()
+                if res:
+                    rows_t2.append(res)
+        p_bar.empty()
+        status_txt.empty()
+        rows_t2.sort(key=lambda x: (x["Score"], x["Vol_x"]), reverse=True)
+        st.session_state["tab2_results"] = rows_t2
 
-        prog.empty()
-        stat.empty()
-        hits.sort(key=lambda x: x["Impact"], reverse=True)
-        st.session_state["t4_news"] = hits
-
-    if "t4_news" in st.session_state:
-        n_list = st.session_state["t4_news"]
-        if n_list:
-            st.success(f"🔥 {len(n_list)} स्टॉक्ससाठी महत्त्वाच्या बातम्या सापडल्या:")
+    if "tab2_results" in st.session_state:
+        r2 = st.session_state["tab2_results"]
+        if r2:
+            st.success(f"🎯 {len(r2)} फक्त Bullish (Swing / Bottom Entry / Intraday) स्टॉक्स सापडले!")
             st.dataframe(
-                pd.DataFrame(n_list),
-                column_config={"Link": st.column_config.LinkColumn("Read", display_text="Open News")},
+                pd.DataFrame(r2),
+                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
                 use_container_width=True,
                 hide_index=True,
             )
         else:
-            st.info("सध्या दिलेल्या निकषांनुसार नवीन पोस्ट-मार्केट बातमी आढळली नाही.")
+            st.info("सध्याच्या निकषांनुसार कोणताही स्टॉक आढळला नाही.")
+
+
+# ==============================================================================
+# TAB 3: TODAY 2%–10% BULLISH NIFTY 500 -> TOMORROW CONTINUE BULLISH?
+# ==============================================================================
+elif selected_tab == TAB_OPTIONS[2]:
+    st.subheader("🔥 टॅब ३: आज 2% ते 10% Bullish झालेले Nifty 500 → उद्या Continue Bullish?")
+    st.caption("सर्व Nifty 500 स्टॉक्समधून आज +2% ते +10% वाढलेले स्टॉक्स शोधून SMF Ribbon + Volume + Close Strength वरून उद्याचा अंदाज देतो.")
+
+    if st.button("🔎 आजचे 2%–10% Bullish Nifty 500 तपासा (उद्याचा अंदाज)", type="primary", use_container_width=True, key="btn_t3_scan"):
+        p_bar = st.progress(0)
+        status_txt = st.empty()
+        rows_t3 = []
+
+        def _scan_t3_stock(item):
+            _, s_name, sec = item
+            df_d = fetch_yahoo_daily_fallback(s_name, range_str="6mo")
+            if df_d.empty or len(df_d) < 55:
+                return None
+            prev_c = float(df_d["close"].iloc[-2])
+            cur_c = float(df_d["close"].iloc[-1])
+            if prev_c <= 0:
+                return None
+            chg_pct = ((cur_c - prev_c) / prev_c) * 100.0
+            if not (2.0 <= chg_pct <= 10.0):
+                return None
+            d_ind = compute_smf_mtf_indicator(df_d, int(SMF_FAST), int(SMF_SLOW), float(SMF_VOL_MULT), int(SMF_LOOKBACK))
+            if d_ind.empty:
+                return None
+            ta = analyze_technical_chart_1d(d_ind)
+            last = d_ind.iloc[-1]
+            hi, lo = float(last["high"]), float(last["low"])
+            close_pos = (cur_c - lo) / max(hi - lo, 1e-6)
+            cont_score = (
+                (30 if bool(last["bull_ribbon"]) else 0)
+                + (25 if float(last["vol_ratio"]) >= 1.3 else 10)
+                + (25 if close_pos >= 0.70 else 0)
+                + (20 if 48 <= ta["RSI"] <= 72 else 0)
+            )
+            verdict = "🟢 High Chance Continue" if cont_score >= 75 else ("🟡 Watch / Moderate" if cont_score >= 50 else "🔴 Weak / Profit Booking Risk")
+            return {
+                "Tomorrow_Outlook": verdict,
+                "Continue_Score_%": cont_score,
+                "Stock": s_name,
+                "Sector": sec,
+                "Today_Chg_%": round(chg_pct, 2),
+                "LTP": round(cur_c, 2),
+                "Close_Strength_%": round(close_pos * 100, 1),
+                "Trend": ta["Trend"],
+                "Candle_Pattern": ta["Candle_Pattern"],
+                "RSI": ta["RSI"],
+                "Vol_x": ta["Vol_x"],
+                "Resistance": ta["Resistance"],
+                "Stop_Loss": ta["Stop_Loss"],
+                "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(s_name)}",
+            }
+
+        total_u = len(n500_list)
+        with ThreadPoolExecutor(max_workers=20) as ex:
+            futs = [ex.submit(_scan_t3_stock, it) for it in n500_list]
+            for i, f in enumerate(as_completed(futs), 1):
+                if i % 15 == 0 or i == total_u:
+                    p_bar.progress(i / max(total_u, 1))
+                    status_txt.caption(f"🔥 स्कॅन सुरू: {i}/{total_u} Nifty 500 स्टॉक्स...")
+                res = f.result()
+                if res:
+                    rows_t3.append(res)
+        p_bar.empty()
+        status_txt.empty()
+        rows_t3.sort(key=lambda x: (x["Continue_Score_%"], x["Today_Chg_%"]), reverse=True)
+        st.session_state["tab3_results"] = rows_t3
+
+    if "tab3_results" in st.session_state:
+        r3 = st.session_state["tab3_results"]
+        if r3:
+            st.success(f"✅ आज +2% ते +10% वाढलेले {len(r3)} Nifty 500 स्टॉक्स तपासले!")
+            st.dataframe(
+                pd.DataFrame(r3),
+                column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("आज 2% ते 10% दरम्यान वाढलेले स्टॉक्स आढळले नाहीत.")
+
+
+# ==============================================================================
+# TAB 4: POST-MARKET IMPORTANT STOCK NEWS (ENGLISH + TECHNICAL SUMMARY)
+# ==============================================================================
+elif selected_tab == TAB_OPTIONS[3]:
+    st.subheader("📰 टॅब ४: मार्केट बंद झाल्यानंतरच्या महत्त्वाच्या स्टॉक बातम्या (Post-Market News)")
+    st.caption("प्रत्येक दिवसाच्या मार्केट क्लोजिंगनंतर (3:30 PM IST नंतर) आलेल्या महत्त्वाच्या बातम्या आणि त्या स्टॉकचा Technical Trend.")
+
+    news_cap = st.slider("किती Nifty 500 स्टॉक्सच्या बातम्या तपासायच्या?", 25, len(n500_list), min(100, len(n500_list)), 25)
+    if st.button("📰 Post-Market News व Technical Trend स्कॅन करा", type="primary", use_container_width=True, key="btn_t4_scan"):
+        p_bar = st.progress(0)
+        status_txt = st.empty()
+        rows_t4 = []
+
+        def _scan_t4(item):
+            _, s_name, sec = item
+            items = fetch_stock_news(s_name, days_window=2)
+            if not items:
+                return None
+            # Prefer news published after 3:30 PM IST or highest impact recent news
+            best = sorted(items, key=lambda x: (1 if (x["dt_obj"] and x["dt_obj"].time() >= dt_time(15, 30)) else 0, x["score"]), reverse=True)[0]
+            after_close = "🌙 After 3:30 PM" if (best["dt_obj"] and best["dt_obj"].time() >= dt_time(15, 30)) else "☀️ Intraday/Recent"
+            df_d = fetch_yahoo_daily_fallback(s_name, range_str="3mo")
+            trend_str = "-"
+            if not df_d.empty:
+                d_ind = compute_smf_mtf_indicator(df_d, int(SMF_FAST), int(SMF_SLOW), float(SMF_VOL_MULT), int(SMF_LOOKBACK))
+                if not d_ind.empty:
+                    trend_str = "🟢 Bullish" if bool(d_ind["bull_ribbon"].iloc[-1]) else "🔴 Bearish"
+            return {
+                "Timing": after_close,
+                "Impact_Score": best["score"],
+                "Sentiment": best["sentiment"],
+                "Stock": s_name,
+                "Sector": sec,
+                "Tech_Trend": trend_str,
+                "Catalyst": best["catalyst"],
+                "Published": best["published"],
+                "Headline": best["title"],
+                "Article": best["link"],
+                "Chart": f"https://www.tradingview.com/chart/?symbol=NSE%3A{urllib.parse.quote(s_name)}",
+            }
+
+        target = n500_list[:news_cap]
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            futs = [ex.submit(_scan_t4, it) for it in target]
+            for i, f in enumerate(as_completed(futs), 1):
+                if i % 10 == 0 or i == len(target):
+                    p_bar.progress(i / max(len(target), 1))
+                    status_txt.caption(f"📰 बातम्या तपासत आहे: {i}/{len(target)}...")
+                res = f.result()
+                if res:
+                    rows_t4.append(res)
+        p_bar.empty()
+        status_txt.empty()
+        rows_t4.sort(key=lambda x: (1 if "After" in x["Timing"] else 0, x["Impact_Score"]), reverse=True)
+        st.session_state["tab4_results"] = rows_t4
+
+    if "tab4_results" in st.session_state:
+        r4 = st.session_state["tab4_results"]
+        if r4:
+            st.success(f"🎯 {len(r4)} स्टॉक्ससाठी महत्त्वाच्या बातम्या सापडल्या!")
+            st.dataframe(
+                pd.DataFrame(r4),
+                column_config={
+                    "Article": st.column_config.LinkColumn("Article", display_text="Read EN"),
+                    "Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart"),
+                },
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("सध्या नवीन Post-Market बातमी आढळली नाही.")
