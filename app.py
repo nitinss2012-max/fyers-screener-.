@@ -8,6 +8,7 @@ import zipfile
 import requests
 import pandas as pd
 import numpy as np
+from urllib.parse import urlparse, parse_qs
 from datetime import datetime, timedelta, date
 import streamlit as st
 
@@ -87,6 +88,7 @@ for key, val in {
     "fyers_secret_key": DEFAULT_SECRET_KEY,
     "fyers_redirect_uri": DEFAULT_REDIRECT_URI,
     "fyers_access_token": DEFAULT_ACCESS_TOKEN,
+    "fyers_auth_url": "",
     "tg_bot_token": DEFAULT_TG_TOKEN,
     "tg_chat_id": DEFAULT_TG_CHAT_ID,
     "last_index_alert_key": "",
@@ -96,7 +98,55 @@ for key, val in {
         st.session_state[key] = val
 
 # ---------------------------------------------------------------------------
-# 5. TELEGRAM HELPER
+# 5. FYERS OAUTH LOGIN HELPERS
+# ---------------------------------------------------------------------------
+def extract_auth_code(raw_input: str) -> str:
+    txt = (raw_input or "").strip()
+    if not txt:
+        return ""
+    if "auth_code=" in txt:
+        try:
+            parsed = urlparse(txt)
+            qs = parse_qs(parsed.query)
+            if "auth_code" in qs and qs["auth_code"]:
+                return qs["auth_code"][0].strip()
+        except Exception:
+            pass
+        # Fallback string split
+        part = txt.split("auth_code=", 1)[1]
+        return part.split("&", 1)[0].strip()
+    return txt
+
+def generate_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) -> str:
+    if not FYERS_SDK_AVAILABLE:
+        return ""
+    session = fyersModel.SessionModel(
+        client_id=client_id.strip(),
+        secret_key=secret_key.strip(),
+        redirect_uri=redirect_uri.strip(),
+        response_type="code",
+        grant_type="authorization_code",
+    )
+    return session.generate_authcode()
+
+def exchange_auth_code_for_token(client_id: str, secret_key: str, redirect_uri: str, auth_code: str):
+    if not FYERS_SDK_AVAILABLE:
+        return None, "fyers_apiv3 इन्स्टॉल नाही."
+    session = fyersModel.SessionModel(
+        client_id=client_id.strip(),
+        secret_key=secret_key.strip(),
+        redirect_uri=redirect_uri.strip(),
+        response_type="code",
+        grant_type="authorization_code",
+    )
+    session.set_token(auth_code.strip())
+    resp = session.generate_token()
+    if isinstance(resp, dict) and resp.get("s") == "ok" and resp.get("access_token"):
+        return resp["access_token"], "OK"
+    return None, str(resp)
+
+# ---------------------------------------------------------------------------
+# 6. TELEGRAM HELPER
 # ---------------------------------------------------------------------------
 def send_telegram_message(text: str, bot_token: str = "", chat_id: str = "") -> bool:
     token = (bot_token or st.session_state.get("tg_bot_token", "")).strip()
@@ -112,7 +162,7 @@ def send_telegram_message(text: str, bot_token: str = "", chat_id: str = "") -> 
         return False
 
 # ---------------------------------------------------------------------------
-# 6. LOAD UNIVERSE (NIFTY 500 & F&O)
+# 7. LOAD UNIVERSE (NIFTY 500 & F&O)
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=3600)
 def load_local_symbol_list(filenames):
@@ -125,7 +175,7 @@ def load_local_symbol_list(filenames):
                 sym_col = next((c for c in ["symbol", "ticker", "stock", "nse_symbol"] if c in df.columns), df.columns[0])
                 for raw in df[sym_col].dropna().astype(str):
                     s = raw.strip().upper().replace("NSE:", "").replace("-EQ", "")
-                    if s and s.isalnum() or "&" in s or "-" in s:
+                    if s and (s.isalnum() or "&" in s or "-" in s):
                         symbols.add(s)
             except Exception:
                 pass
@@ -160,7 +210,7 @@ def get_universes():
     return sorted(list(n500_set)), sorted(list(fno_set)), n500_non_fno
 
 # ---------------------------------------------------------------------------
-# 7. FYERS CLIENT & RATE-LIMIT SAFE HISTORY FETCHER
+# 8. FYERS CLIENT & RATE-LIMIT SAFE HISTORY FETCHER
 # ---------------------------------------------------------------------------
 def get_fyers_client():
     cid = st.session_state.get("fyers_client_id", "").strip()
@@ -200,7 +250,7 @@ def fetch_fyers_history_df(fyers, symbol: str, resolution: str = "D", days_back:
         return pd.DataFrame()
 
 # ---------------------------------------------------------------------------
-# 8. TECHNICAL INDICATORS & CANDLESTICK PATTERNS
+# 9. TECHNICAL INDICATORS & CANDLESTICK PATTERNS
 # ---------------------------------------------------------------------------
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -261,7 +311,7 @@ def detect_bearish_candle(df: pd.DataFrame) -> str:
     return "None"
 
 # ---------------------------------------------------------------------------
-# 9. NSE POST-MARKET DELIVERY CSV AUTO-FETCHER
+# 10. NSE POST-MARKET DELIVERY CSV AUTO-FETCHER
 # ---------------------------------------------------------------------------
 def fetch_nse_delivery_csv(target_date: date):
     d_str = target_date.strftime("%d%m%Y")
@@ -322,7 +372,7 @@ def normalize_nse_csv(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 # ---------------------------------------------------------------------------
-# 10. GLOBAL MARKETS (LIGHTWEIGHT YAHOO QUOTE)
+# 11. GLOBAL MARKETS (LIGHTWEIGHT YAHOO QUOTE)
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=300)
 def fetch_global_markets():
@@ -358,7 +408,7 @@ def fetch_global_markets():
     return pd.DataFrame(rows)
 
 # ---------------------------------------------------------------------------
-# 11. HEADER & SETTINGS
+# 12. HEADER & SETTINGS (WITH FULL FYERS OAUTH LOGIN LINK)
 # ---------------------------------------------------------------------------
 st.title("📊 भारत मार्केट — SMF + MTF Order Block Screener")
 
@@ -366,7 +416,7 @@ fyers = get_fyers_client()
 if fyers is not None:
     st.success(f"✅ आजचा ({today_str()}) Fyers Access Token सक्रिय आहे!")
 else:
-    st.warning("⚠️ Fyers Access Token सेट नाही. खालील Settings मध्ये Client ID आणि Token टाका.")
+    st.warning("⚠️ Fyers Access Token सेट नाही. खालील Settings मध्ये जाऊन लॉगिन लिंक तयार करा किंवा Access Token पेस्ट करा.")
 
 with st.expander("🔑 Fyers Daily Auto-Login & API Settings"):
     c1, c2 = st.columns(2)
@@ -375,7 +425,50 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings"):
         st.session_state["fyers_secret_key"] = st.text_input("Fyers Secret Key", value=st.session_state["fyers_secret_key"], type="password")
     with c2:
         st.session_state["fyers_redirect_uri"] = st.text_input("Redirect URI", value=st.session_state["fyers_redirect_uri"])
-        st.session_state["fyers_access_token"] = st.text_input("Access Token", value=st.session_state["fyers_access_token"], type="password")
+        st.session_state["fyers_access_token"] = st.text_input("Access Token (Auto किंवा Manual)", value=st.session_state["fyers_access_token"], type="password")
+
+    st.markdown("---")
+    st.caption("🔐 **Fyers Daily Login (Link जनरेट करून Access Token मिळवा):**")
+    if st.button("🔗 Fyers Login Link तयार करा"):
+        cid = st.session_state["fyers_client_id"].strip()
+        sec = st.session_state["fyers_secret_key"].strip()
+        ruri = st.session_state["fyers_redirect_uri"].strip()
+        if not cid or not sec or not ruri:
+            st.error("कृपया आधी Client ID, Secret Key आणि Redirect URI भरा.")
+        elif not FYERS_SDK_AVAILABLE:
+            st.error("`fyers-apiv3` लायब्ररी इन्स्टॉल नाही. `requirements.txt` तपासा.")
+        else:
+            try:
+                auth_url = generate_fyers_login_url(cid, sec, ruri)
+                st.session_state["fyers_auth_url"] = auth_url
+            except Exception as e:
+                st.error(f"Login Link तयार करताना एरर: {e}")
+
+    if st.session_state.get("fyers_auth_url"):
+        st.markdown(f"👉 **[येथे क्लिक करून Fyers मध्ये लॉगिन करा]({st.session_state['fyers_auth_url']})**")
+        st.code(st.session_state["fyers_auth_url"], language=None)
+
+    raw_auth_input = st.text_input(
+        "लॉगिननंतर मिळालेली Redirect URL किंवा auth_code येथे पेस्ट करा:",
+        placeholder="https://.../?auth_code=XXXX या फक्त XXXX",
+    )
+    if st.button("✅ Auth Code वरून Access Token जनरेट करा"):
+        code_val = extract_auth_code(raw_auth_input)
+        cid = st.session_state["fyers_client_id"].strip()
+        sec = st.session_state["fyers_secret_key"].strip()
+        ruri = st.session_state["fyers_redirect_uri"].strip()
+        if not code_val:
+            st.error("कृपया वैध Redirect URL किंवा auth_code पेस्ट करा.")
+        elif not cid or not sec or not ruri:
+            st.error("कृपया Client ID, Secret Key आणि Redirect URI भरा.")
+        else:
+            tok, msg = exchange_auth_code_for_token(cid, sec, ruri, code_val)
+            if tok:
+                st.session_state["fyers_access_token"] = tok
+                st.success("✅ Access Token यशस्वीरित्या जनरेट व सेव्ह झाला!")
+                st.rerun()
+            else:
+                st.error(f"Token जनरेट करताना एरर: {msg}")
 
 with st.expander("📲 Telegram & Mobile Notification Settings"):
     t1, t2 = st.columns(2)
@@ -395,7 +488,7 @@ n500_list, fno_list, n500_non_fno = get_universes()
 st.caption(f"Nifty 500: {len(n500_list)} | F&O: {len(fno_list)} | Nifty 500 (F&O वगळून): {len(n500_non_fno)} | Indicator: SMF + MTF Order Block Approx (20, 50, 1.5, 20)")
 
 # ---------------------------------------------------------------------------
-# 12. VERTICALLY STACKED TABS (MOBILE FRIENDLY)
+# 13. VERTICALLY STACKED TABS (MOBILE FRIENDLY)
 # ---------------------------------------------------------------------------
 TAB_OPTIONS = [
     "1️⃣ Nifty & BankNifty (15m Live + Candlestick + Auto Alert)",
@@ -449,7 +542,7 @@ if selected_tab == TAB_OPTIONS[0]:
                 send_telegram_message(msg)
 
 # ---------------------------------------------------------------------------
-# TAB 2: LIVE FYERS SCANNER (NO DELIVERY % NEEDED! USES RVOL + PDH + VWAP)
+# TAB 2: LIVE FYERS SCANNER (RVOL + PDH + VWAP + 20 EMA)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[1]:
     st.subheader("2️⃣ Live Intraday & Swing Scanner (Fyers API)")
