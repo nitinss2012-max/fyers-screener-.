@@ -450,7 +450,7 @@ def compute_smf_mtf_indicator(
     - Breakout (BR): Close > Highest High of previous `lookback` bars + Bull Ribbon + Vol Spike
     - Prev Day Low (1D OB Ref) bounce detection
     """
-    if df is None or df.empty or len(df) < max(ema_slow, lookback) + 2:
+    if df is None or df.empty or len(df) < max(min(ema_slow, 50), lookback) + 2:
         return pd.DataFrame()
     d = df.copy().sort_values("datetime").reset_index(drop=True)
     d["ema_fast"] = d["close"].ewm(span=ema_fast, adjust=False).mean()
@@ -641,8 +641,10 @@ def start_bg_worker_once():
 # ==============================================================================
 def scan_single_non_fno_swing(item, ema_fast, ema_slow, vol_mult, lookback):
     _, s_name, sector = item
+    if ema_fast >= ema_slow:
+        ema_fast, ema_slow = ema_slow, ema_fast
     df_1d = fetch_yahoo_daily_df(s_name, range_str="6mo")
-    if df_1d.empty or len(df_1d) < 55:
+    if df_1d.empty or len(df_1d) < 40:
         return None
 
     ind = compute_smf_mtf_indicator(df_1d, ema_fast=ema_fast, ema_slow=ema_slow, vol_mult=vol_mult, lookback=lookback)
@@ -723,13 +725,20 @@ def scan_single_non_fno_swing(item, ema_fast, ema_slow, vol_mult, lookback):
 # ==============================================================================
 # TAB 3 WORKER: NIFTY 500 BULLISH 2%–10% ON SELECTED DATE -> CONTINUE TOMORROW?
 # ==============================================================================
-def scan_single_continuation_2_10(item, target_date_str: str, min_pct: float, max_pct: float, ema_fast: int, ema_slow: int, vol_mult: float):
-    _, s_name, sector = item
-    df_1d = fetch_yahoo_daily_df(s_name, range_str="6mo")
-    if df_1d.empty or len(df_1d) < 35:
+def scan_single_continuation_2_10(item, target_date_str: str, min_pct: float, max_pct: float, ema_fast: int, ema_slow: int, vol_mult: float, fyers_client=None):
+    fyers_sym, s_name, sector = item
+    if ema_fast >= ema_slow:
+        ema_fast, ema_slow = ema_slow, ema_fast
+    df_1d = pd.DataFrame()
+    if fyers_client is not None:
+        df_1d = get_candles(fyers_client, fyers_sym, "D", 190)
+    if df_1d.empty:
+        df_1d = fetch_yahoo_daily_df(s_name, range_str="6mo")
+    if df_1d.empty or len(df_1d) < 25:
         return None
+    df_1d = df_1d.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
     df_f = df_1d[df_1d["datetime"].dt.strftime("%Y-%m-%d") <= target_date_str].reset_index(drop=True)
-    if len(df_f) < 25:
+    if len(df_f) < 22:
         return None
 
     c_td, c_pr = df_f.iloc[-1], df_f.iloc[-2]
@@ -1087,46 +1096,70 @@ elif selected_tab == TAB_OPTIONS[1]:
 # TAB 3: NIFTY 500 BULLISH 2%–10% ON SELECTED DATE -> CONTINUE TOMORROW?
 # ==============================================================================
 elif selected_tab == TAB_OPTIONS[2]:
-    st.subheader("🔮 टॅब ३: 2%–10% Bullish झालेले Nifty 500 स्टॉक्स (उद्या Continue होणार का?)")
+    st.subheader("🔮 टॅब ३: Bullish झालेले Nifty 500 स्टॉक्स (उद्या Continue होणार का?)")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        t3_date = st.date_input("तारीख निवडा", value=datetime.now(IST).date(), key="t3_date")
+        t3_date = st.date_input("तारीख निवडा", value=datetime.now(IST).date(), key="t3_date_v4")
     with c2:
-        t3_rng = st.slider("Bullish % मर्यादा", 1.0, 15.0, (2.0, 10.0), 0.5, key="t3_rng")
+        t3_rng = st.slider("Bullish % मर्यादा", 1.0, 15.0, (2.0, 10.0), 0.5, key="t3_rng_v4")
     with c3:
-        t3_fast = st.number_input("Fast EMA", 5, 50, 20, key="t3_fast")
+        t3_fast = st.number_input("Fast EMA", min_value=5, max_value=100, value=20, step=1, key="t3_fast_v4")
     with c4:
-        t3_slow = st.number_input("Slow EMA", 10, 200, 50, key="t3_slow")
+        t3_slow = st.number_input("Slow EMA", min_value=20, max_value=200, value=50, step=1, key="t3_slow_v4")
+
+    if int(t3_fast) >= int(t3_slow):
+        st.warning(f"⚠️ Fast EMA ({t3_fast}) हा Slow EMA ({t3_slow}) पेक्षा लहान हवा; स्कॅनमध्ये आपोआप योग्य क्रमाने वापरले जाईल.")
 
     if st.button(f"🔍 संपूर्ण {len(n500_list)} स्टॉक्स तपासा (Continuation Analysis)", type="primary", use_container_width=True):
         hits = []
+        fetched_ok = 0
         p_bar = st.progress(0)
         st_lbl = st.empty()
         total = len(n500_list)
         dt_str = t3_date.strftime("%Y-%m-%d")
-        with ThreadPoolExecutor(max_workers=20) as ex:
+
+        cur_st_t3 = load_store()
+        fyers_t3 = None
+        if cur_st_t3.get("access_token") and cur_st_t3.get("token_date") == today_str:
+            fyers_t3 = fyersModel.FyersModel(
+                client_id=cur_st_t3["client_id"].strip(),
+                is_async=False,
+                token=cur_st_t3["access_token"].strip(),
+                log_path="",
+            )
+
+        with ThreadPoolExecutor(max_workers=10) as ex:
             futs = [
-                ex.submit(scan_single_continuation_2_10, it, dt_str, float(t3_rng[0]), float(t3_rng[1]), int(t3_fast), int(t3_slow), 1.5)
+                ex.submit(
+                    scan_single_continuation_2_10,
+                    it, dt_str, float(t3_rng[0]), float(t3_rng[1]),
+                    int(t3_fast), int(t3_slow), 1.5, fyers_t3
+                )
                 for it in n500_list
             ]
             done = 0
             for f in as_completed(futs):
                 done += 1
-                if done % 10 == 0 or done == total:
+                if done % 15 == 0 or done == total:
                     p_bar.progress(done / max(total, 1))
                     st_lbl.caption(f"🔮 तपासत आहे: {done}/{total} स्टॉक्स...")
                 res = f.result()
                 if res:
+                    fetched_ok += 1
                     hits.append(res)
         p_bar.empty()
         st_lbl.empty()
         hits.sort(key=lambda x: x["Score_%"], reverse=True)
         st.session_state["tab3_hits"] = hits
+        st.session_state["tab3_meta"] = {"date": dt_str, "rng": f"{t3_rng[0]}%–{t3_rng[1]}%", "total": total, "matched": fetched_ok}
 
     if "tab3_hits" in st.session_state:
         t3_list = st.session_state["tab3_hits"]
+        meta3 = st.session_state.get("tab3_meta", {})
+        if meta3:
+            st.caption(f"तपासलेले: {meta3.get('total', 0)} | तारीख: {meta3.get('date', '')} | रेंज: {meta3.get('rng', '')} | जुळलेले: {meta3.get('matched', 0)}")
         if t3_list:
-            st.success(f"✅ {len(t3_list)} स्टॉक्स 2%–10% Bullish झाले असून उद्याच्या Continuation संभाव्यतेनुसार रँक केले आहेत:")
+            st.success(f"✅ {len(t3_list)} स्टॉक्स निवडलेल्या रेंजमध्ये Bullish झाले असून उद्याच्या Continuation संभाव्यतेनुसार रँक केले आहेत:")
             st.dataframe(
                 pd.DataFrame(t3_list),
                 column_config={"Chart": st.column_config.LinkColumn("Chart", display_text="Open Chart")},
@@ -1134,7 +1167,7 @@ elif selected_tab == TAB_OPTIONS[2]:
                 hide_index=True,
             )
         else:
-            st.info("निवडलेल्या तारखेला 2%–10% Bullish रेंजमध्ये कोणताही स्टॉक आढळला नाही.")
+            st.info("निवडलेल्या तारखेला व रेंजमध्ये कोणताही स्टॉक आढळला नाही (सुट्टीचा दिवस असल्यास मागील ट्रेडिंग तारीख निवडा).")
 
 # ==============================================================================
 # TAB 4: POST-MARKET IMPORTANT STOCK NEWS
