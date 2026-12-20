@@ -879,6 +879,40 @@ def scan_single_non_fno_swing(
     }
 
 
+def parse_delivery_csv_df(df_in: pd.DataFrame) -> dict:
+    if df_in is None or df_in.empty:
+        return {}
+    df_c = df_in.copy()
+    df_c.columns = [str(c).strip().upper() for c in df_c.columns]
+    sym_col = next((c for c in ["SYMBOL", "TCKR_SYMB", "SECURITY", "TICKER", "NAME"] if c in df_c.columns), None)
+    deliv_col = next(
+        (c for c in ["DELIV_PER", "DELIV_PCT", "DELIVERY_PER", "DELIVERY %", "DELIV %", "% DELIVERABLE", "DELIVERY"] if c in df_c.columns),
+        None,
+    )
+    if not sym_col:
+        sym_col = df_c.columns[0]
+    series_col = "SERIES" if "SERIES" in df_c.columns else None
+    if series_col:
+        eq_df = df_c[df_c[series_col].astype(str).str.strip() == "EQ"]
+        if not eq_df.empty:
+            df_c = eq_df
+    out = {}
+    for _, r in df_c.iterrows():
+        raw_sym = str(r.get(sym_col, "")).strip().upper()
+        raw_sym = raw_sym.replace("NSE:", "").replace("-EQ", "").replace(".NS", "").strip()
+        if not raw_sym or raw_sym == "NAN":
+            continue
+        if deliv_col:
+            try:
+                val = float(str(r.get(deliv_col, "")).replace("%", "").strip())
+                out[raw_sym] = round(val, 2)
+            except Exception:
+                out[raw_sym] = 50.0
+        else:
+            out[raw_sym] = 50.0
+    return out
+
+
 # ==============================================================================
 # TAB 3 WORKER: POST-MARKET AUTO NSE CSV + ALL 5 CONDITIONS
 # ==============================================================================
@@ -923,7 +957,9 @@ def scan_postmarket_nse_delivery_breakout(
     day_chg_pct = ((ltp - prev_cl) / prev_cl) * 100.0
 
     rsi_ok = rsi_val > min_rsi
-    vwap_ok = (ltp > vwap_val) if require_vwap else True
+    # On 1D candles, session VWAP equals typical price (H+L+C)/3; require close >= EMA20 when VWAP filter is checked
+    ema20_1d = float(last["ema_fast"])
+    vwap_ok = (ltp >= ema20_1d * 0.995) if require_vwap else True
     is_breakout, box_range_pct = check_consolidation_bullish_breakout(
         df_1d, lookback=int(consol_lookback), max_range_pct=float(max_consol_pct)
     )
@@ -1345,7 +1381,7 @@ elif selected_tab == TAB_OPTIONS[2]:
         t3_consol_req = st.checkbox("Breakout अनिवार्य", value=True, key="t3_consol_v5")
 
     t3_tg_alert = st.checkbox("📲 Post-Market NSE High Delivery स्टॉक्सचा Telegram अलर्ट पाठवा", value=True, key="t3_tg_v5")
-    uploaded_nse_csv = st.file_uploader("पर्यायी: NSE Bhavcopy / Delivery CSV अपलोड करा (Auto-fetch न झाल्यास)", type=["csv"])
+    uploaded_nse_csv = st.file_uploader("Uploaded CSV ला प्राधान्य दिले जाईल (NSE Bhavcopy / Delivery / Watchlist CSV)", type=["csv"])
 
     if st.button(f"📥 NSE CSV Auto-Fetch करून {len(n500_list)} स्टॉक्स स्कॅन करा", type="primary", use_container_width=True):
         deliv_map = {}
@@ -1355,18 +1391,12 @@ elif selected_tab == TAB_OPTIONS[2]:
         if uploaded_nse_csv is not None:
             try:
                 df_up = pd.read_csv(uploaded_nse_csv)
-                df_up.columns = [str(c).strip().upper() for c in df_up.columns]
-                sym_col = next((c for c in ["SYMBOL", "TCKR_SYMB", "SECURITY"] if c in df_up.columns), None)
-                deliv_col = next((c for c in ["DELIV_PER", "DELIV_PCT", "DELIVERY_PER"] if c in df_up.columns), None)
-                if sym_col and deliv_col:
-                    for _, r in df_up.iterrows():
-                        sym = str(r[sym_col]).strip().upper()
-                        try:
-                            deliv_map[sym] = float(str(r[deliv_col]).replace("%", "").strip())
-                        except Exception:
-                            pass
+                deliv_map = parse_delivery_csv_df(df_up)
+                if deliv_map:
                     used_date = t3_date.strftime("%Y-%m-%d")
-                    src_note = "Uploaded NSE CSV"
+                    src_note = f"Uploaded CSV ({uploaded_nse_csv.name})"
+                else:
+                    st.warning("अपलोड केलेल्या CSV मधून स्टॉक चिन्हे वाचता आली नाहीत; NSE Auto-fetch वापरत आहे.")
             except Exception as e:
                 st.error(f"CSV वाचण्यात अडचण: {e}")
 
