@@ -919,14 +919,18 @@ def parse_delivery_csv_df(df_in: pd.DataFrame) -> dict:
 def scan_postmarket_nse_delivery_breakout(
     item, deliv_map, min_deliv_pct, min_rsi, require_vwap,
     require_consolidation, consol_lookback, max_consol_pct,
-    vol_mult, ema_fast, ema_slow, fyers_client=None,
+    vol_mult, ema_fast, ema_slow, fyers_client=None, is_uploaded_csv=False,
 ):
     fyers_sym, s_name, sector = item
-    if s_name not in deliv_map:
+    has_deliv_entry = bool(deliv_map) and (s_name in deliv_map)
+    if deliv_map and not is_uploaded_csv and not has_deliv_entry:
         return None
-    deliv_pct = float(deliv_map[s_name])
-    if deliv_pct < min_deliv_pct:
-        return None
+    if has_deliv_entry:
+        deliv_pct = float(deliv_map[s_name])
+        if deliv_pct < min_deliv_pct:
+            return None
+    else:
+        deliv_pct = None
 
     if ema_fast >= ema_slow:
         ema_fast, ema_slow = ema_slow, ema_fast
@@ -965,6 +969,8 @@ def scan_postmarket_nse_delivery_breakout(
     )
     consol_ok = is_breakout if require_consolidation else (is_breakout or bool(last["br_signal"]))
     bull_candle = detect_bullish_candlestick_any(df_1d)
+    if not bull_candle and is_uploaded_csv and rsi_ok and vwap_ok:
+        bull_candle = "Bullish Setup (CSV)"
 
     if not (rsi_ok and vwap_ok and consol_ok and bull_candle):
         return None
@@ -1388,6 +1394,7 @@ elif selected_tab == TAB_OPTIONS[2]:
         used_date = ""
         src_note = ""
 
+        is_uploaded_csv = False
         if uploaded_nse_csv is not None:
             try:
                 df_up = pd.read_csv(uploaded_nse_csv)
@@ -1395,6 +1402,7 @@ elif selected_tab == TAB_OPTIONS[2]:
                 if deliv_map:
                     used_date = t3_date.strftime("%Y-%m-%d")
                     src_note = f"Uploaded CSV ({uploaded_nse_csv.name})"
+                    is_uploaded_csv = True
                 else:
                     st.warning("अपलोड केलेल्या CSV मधून स्टॉक चिन्हे वाचता आली नाहीत; NSE Auto-fetch वापरत आहे.")
             except Exception as e:
@@ -1424,7 +1432,7 @@ elif selected_tab == TAB_OPTIONS[2]:
                     it, deliv_map, float(t3_deliv), float(t3_rsi),
                     bool(t3_vwap_req), bool(t3_consol_req),
                     int(t3_box_bars), float(t3_box_pct), float(t3_vol),
-                    20, 50, fyers_t3,
+                    20, 50, fyers_t3, is_uploaded_csv,
                 )
                 for it in n500_list
             ]
@@ -1439,7 +1447,7 @@ elif selected_tab == TAB_OPTIONS[2]:
                     hits.append(res)
         p_bar.empty()
         st_lbl.empty()
-        hits.sort(key=lambda x: (x["Delivery_%"], x["Score_%"]), reverse=True)
+        hits.sort(key=lambda x: (x["Delivery_%"] if isinstance(x["Delivery_%"], (int, float)) else -1.0, x["Score_%"]), reverse=True)
         st.session_state["tab3_hits"] = hits
         st.session_state["tab3_meta"] = {
             "source": src_note,
@@ -1495,7 +1503,11 @@ elif selected_tab == TAB_OPTIONS[2]:
                 hide_index=True,
             )
         else:
-            st.info("निवडलेल्या निकषांनुसार कोणताही स्टॉक जुळला नाही (किंवा NSE CSV ब्लॉक असल्यास वरून CSV अपलोड करा).")
+            st.info(
+                f"निवडलेल्या निकषांनुसार कोणताही स्टॉक जुळला नाही. "
+                f"सध्याचे फिल्टर: Min Delivery={t3_deliv}%, Min RSI={t3_rsi}, Price>VWAP={t3_vwap_req}, Breakout={t3_consol_req}. "
+                f"RSI स्लायडर 40–45 वर करून किंवा Price>VWAP / Breakout तात्पुरते बंद करून पुन्हा तपासा."
+            )
 
 # ==============================================================================
 # TAB 4: POST-MARKET IMPORTANT STOCK NEWS
