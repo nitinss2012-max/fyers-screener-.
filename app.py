@@ -118,6 +118,7 @@ for key, val in {
     "last_scan_slot_t2": "",
     "last_scan_slot_t3": "",
     "last_scan_date_t4": "",
+    "last_fyers_error": "",        # Stores exact Fyers API error for diagnostics
     "t2_results_df": pd.DataFrame(),
     "t3_results_df": pd.DataFrame(),
     "t4_results_df": pd.DataFrame(),
@@ -208,7 +209,10 @@ def load_local_symbol_list(filenames):
             try:
                 df = pd.read_csv(fname)
                 df.columns = [str(c).strip().lower() for c in df.columns]
-                sym_col = next((c for c in ["symbol", "ticker", "stock", "nse_symbol"] if c in df.columns), df.columns[0])
+                sym_col = next(
+                    (c for c in ["symbol", "ticker", "stock", "nse_symbol", "tradingsymbol"] if c in df.columns),
+                    df.columns[0],
+                )
                 for raw in df[sym_col].dropna().astype(str):
                     s = raw.strip().upper().replace("NSE:", "").replace("-EQ", "")
                     if s and (s.isalnum() or "&" in s or "-" in s):
@@ -246,7 +250,7 @@ def get_universes():
     return sorted(list(n500_set)), sorted(list(fno_set)), n500_non_fno
 
 # ---------------------------------------------------------------------------
-# 8. FYERS CLIENT, HISTORY & OPTION CHAIN (CHANGE IN OI)
+# 8. FYERS CLIENT, HISTORY & OPTION CHAIN (WITH ERROR DIAGNOSTICS)
 # ---------------------------------------------------------------------------
 def get_fyers_client():
     cid = st.session_state.get("fyers_client_id", "").strip()
@@ -255,7 +259,8 @@ def get_fyers_client():
         return None
     try:
         return fyersModel.FyersModel(client_id=cid, token=token, is_async=False, log_path="")
-    except Exception:
+    except Exception as e:
+        st.session_state["last_fyers_error"] = f"Client Error: {e}"
         return None
 
 def fetch_fyers_history_df(fyers, symbol: str, resolution: str = "15", days_back: int = 10) -> pd.DataFrame:
@@ -274,7 +279,14 @@ def fetch_fyers_history_df(fyers, symbol: str, resolution: str = "15", days_back
     }
     try:
         resp = fyers.history(data=data)
-        if not isinstance(resp, dict) or resp.get("s") != "ok" or not resp.get("candles"):
+        if not isinstance(resp, dict):
+            st.session_state["last_fyers_error"] = f"Unexpected response for {f_sym}: {resp}"
+            return pd.DataFrame()
+        if resp.get("s") != "ok":
+            err_msg = resp.get("message") or resp.get("code") or str(resp)
+            st.session_state["last_fyers_error"] = f"{f_sym}: {err_msg}"
+            return pd.DataFrame()
+        if not resp.get("candles"):
             return pd.DataFrame()
         df = pd.DataFrame(resp["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
         df["dt"] = pd.to_datetime(df["ts"], unit="s") + IST_OFFSET
@@ -282,7 +294,8 @@ def fetch_fyers_history_df(fyers, symbol: str, resolution: str = "15", days_back
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df = df.dropna().reset_index(drop=True)
         return df
-    except Exception:
+    except Exception as e:
+        st.session_state["last_fyers_error"] = f"{f_sym}: {e}"
         return pd.DataFrame()
 
 def fetch_fno_option_oi(fyers, sym: str):
@@ -397,7 +410,6 @@ def check_sr_and_false_breakout(df_15m: pd.DataFrame):
         dist = abs(last["close"] - lvl_val) / lvl_val
         near_level = (dist <= tol) or (last["low"] <= lvl_val <= last["high"])
         if near_level:
-            # False breakout check: broke above/below S/R but failed to close beyond it
             is_false_up = (last["high"] > lvl_val) and (last["close"] < lvl_val) and (last["close"] > last["open"])
             is_false_dn = (last["low"] < lvl_val) and (last["close"] > lvl_val) and (last["close"] < last["open"])
             if is_false_up or is_false_dn:
@@ -478,7 +490,6 @@ def fetch_global_markets():
 # ---------------------------------------------------------------------------
 def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
     df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=7)
-    # Wait until candle is closed
     df_c = get_last_closed_candle_df(df, tf_minutes=15)
     if df_c.empty or len(df_c) < 15:
         return None
@@ -529,6 +540,7 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
     }
 
 def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, tab_label: str = ""):
+    st.session_state["last_fyers_error"] = ""
     results = []
     with ThreadPoolExecutor(max_workers=6) as ex:
         futures = {ex.submit(scan_single_stock_15m, fyers, s, is_fno): s for s in symbol_list}
@@ -546,7 +558,6 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
 
     df_out = pd.DataFrame(results).sort_values(by="Score", ascending=False).reset_index(drop=True)
 
-    # Send Telegram alerts ONLY when automatic scan triggers (send_tg=True)
     if send_tg and st.session_state.get("auto_alert_enabled", True):
         for _, r in df_out.head(10).iterrows():
             alert_key = (r["Stock"], r["Candle Time"], r["Pattern"])
@@ -569,7 +580,6 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
                 )
                 send_telegram_message(msg)
 
-    # Ordered columns: 1) Sentiment & %, 2) Stock Name, 3) Call Writing, 4) Put Writing, 5) फरक
     cols = [
         "Sentiment & %",
         "Stock",
@@ -590,6 +600,7 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
 # 12. TAB 4: DAILY TIMEFRAME SCAN (3:15 PM - 3:25 PM IST)
 # ---------------------------------------------------------------------------
 def scan_daily_315_325(fyers, stock_list, fno_set):
+    st.session_state["last_fyers_error"] = ""
     results = []
     data_ok = 0
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -643,7 +654,7 @@ def scan_daily_315_325(fyers, stock_list, fno_set):
     return pd.DataFrame(results).sort_values(by="Score %", ascending=False).reset_index(drop=True), diag
 
 # ---------------------------------------------------------------------------
-# 13. TAB 5: MON-SAT LIVE NEWS & STOCK IMPACT TABLE
+# 13. TAB 5: MON-SAT LIVE NEWS & STOCK IMPACT TABLE (ORDERED: STOCK -> IMPACT -> NEWS)
 # ---------------------------------------------------------------------------
 def analyze_news_impact(title: str) -> str:
     t = (title or "").lower()
@@ -670,9 +681,9 @@ def fetch_mon_sat_news_table(symbols_list):
                 for it in root.findall(".//item")[:15]:
                     title = it.findtext("title", "")
                     rows.append({
-                        "Stock": "MARKET",
-                        "बातमी (News)": title,
+                        "Stock (स्टॉकचे नाव)": "MARKET",
                         "स्टॉकवर परिणाम (Impact)": analyze_news_impact(title),
+                        "काय न्यूज आहे (News)": title,
                         "वेळ (Published)": it.findtext("pubDate", ""),
                         "Link": it.findtext("link", ""),
                     })
@@ -690,9 +701,9 @@ def fetch_mon_sat_news_table(symbols_list):
                 for it in root.findall(".//item")[:2]:
                     title = it.findtext("title", "")
                     rows.append({
-                        "Stock": sym,
-                        "बातमी (News)": title,
+                        "Stock (स्टॉकचे नाव)": sym,
                         "स्टॉकवर परिणाम (Impact)": analyze_news_impact(title),
+                        "काय न्यूज आहे (News)": title,
                         "वेळ (Published)": it.findtext("pubDate", ""),
                         "Link": it.findtext("link", ""),
                     })
@@ -705,11 +716,9 @@ def fetch_mon_sat_news_table(symbols_list):
 # ---------------------------------------------------------------------------
 st.title("📊 भारत मार्केट — SMF + MTF Order Block Screener")
 
-# Auto-refresh every 15 minutes
 if st.session_state.get("auto_alert_enabled", True) and AUTOREFRESH_AVAILABLE:
     st_autorefresh(interval=15 * 60 * 1000, key="auto_scan_15m_refresh")
 
-# Pre-generate Fyers login URL automatically if credentials are present
 if (
     not st.session_state.get("fyers_auth_url")
     and st.session_state.get("fyers_client_id")
@@ -814,6 +823,7 @@ if selected_tab == TAB_OPTIONS[0]:
         if fyers is None:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
+            st.session_state["last_fyers_error"] = ""
             rows = []
             for name, sym in [("NIFTY 50", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]:
                 df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=7)
@@ -835,6 +845,8 @@ if selected_tab == TAB_OPTIONS[0]:
                     "Candle": pat if pat != "None" else "-",
                 })
             st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            if st.session_state.get("last_fyers_error"):
+                st.error(f"Fyers API Error: {st.session_state['last_fyers_error']}")
 
 # ---------------------------------------------------------------------------
 # TAB 2: F&O STOCKS (15m CLOSED-CANDLE AUTO SCAN + OI CHG + TELEGRAM)
@@ -862,6 +874,8 @@ elif selected_tab == TAB_OPTIONS[1]:
 
     if st.session_state.get("t2_diag"):
         st.caption(st.session_state["t2_diag"])
+    if st.session_state.get("last_fyers_error"):
+        st.error(f"Fyers API Error: {st.session_state['last_fyers_error']}")
 
     df_t2 = st.session_state["t2_results_df"]
     if not df_t2.empty:
@@ -896,6 +910,8 @@ elif selected_tab == TAB_OPTIONS[2]:
 
     if st.session_state.get("t3_diag"):
         st.caption(st.session_state["t3_diag"])
+    if st.session_state.get("last_fyers_error"):
+        st.error(f"Fyers API Error: {st.session_state['last_fyers_error']}")
 
     df_t3 = st.session_state["t3_results_df"]
     if not df_t3.empty:
@@ -927,6 +943,8 @@ elif selected_tab == TAB_OPTIONS[3]:
 
     if st.session_state.get("t4_diag"):
         st.caption(st.session_state["t4_diag"])
+    if st.session_state.get("last_fyers_error"):
+        st.error(f"Fyers API Error: {st.session_state['last_fyers_error']}")
 
     df_t4 = st.session_state["t4_results_df"]
     if not df_t4.empty:
@@ -936,7 +954,7 @@ elif selected_tab == TAB_OPTIONS[3]:
         st.info("3:15 ते 3:25 या वेळेत ऑटो स्कॅन होईल किंवा वरचे बटण दाबून आत्ताच तपासा.")
 
 # ---------------------------------------------------------------------------
-# TAB 5: MON-SAT LIVE NEWS & STOCK IMPACT TABLE
+# TAB 5: MON-SAT LIVE NEWS & STOCK IMPACT TABLE (STOCK -> IMPACT -> NEWS)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[4]:
     st.subheader("5️⃣ सोमवार ते शनिवार लाईव्ह न्यूज आणि स्टॉक परिणाम")
