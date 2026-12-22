@@ -133,6 +133,9 @@ for key, val in {
     "t3_results_df": pd.DataFrame(),
     "t4_results_df": pd.DataFrame(),
     "t5_news_df": pd.DataFrame(),
+    "t2_diag": "",
+    "t3_diag": "",
+    "t4_diag": "",
 }.items():
     if key not in st.session_state:
         st.session_state[key] = val
@@ -267,7 +270,7 @@ def get_fyers_client():
     except Exception:
         return None
 
-def fetch_fyers_history_df(fyers, symbol: str, resolution: str = "15", days_back: int = 7) -> pd.DataFrame:
+def fetch_fyers_history_df(fyers, symbol: str, resolution: str = "15", days_back: int = 10) -> pd.DataFrame:
     if fyers is None:
         return pd.DataFrame()
     f_sym = symbol if ":" in symbol else clean_symbol_to_fyers(symbol)
@@ -335,7 +338,7 @@ def get_last_closed_candle_df(df: pd.DataFrame, tf_minutes: int = 15) -> pd.Data
     return df
 
 # ---------------------------------------------------------------------------
-# 9. TECHNICAL INDICATORS, S/R LEVELS, PATTERNS & 5m PULLBACK SETUP
+# 9. TECHNICAL INDICATORS, S/R LEVELS, PATTERNS (RELAXED CONDITIONS)
 # ---------------------------------------------------------------------------
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -350,7 +353,7 @@ def compute_ema(series: pd.Series, span: int) -> pd.Series:
     return series.ewm(span=span, adjust=False).mean()
 
 def detect_candlestick_pattern(df: pd.DataFrame):
-    """Returns (direction, pattern_name). Only strong/clear patterns."""
+    """Relaxed candlestick detection so live & daily scans catch more valid setups."""
     if len(df) < 3:
         return "None", "None"
     c = df.iloc[-1]
@@ -360,32 +363,45 @@ def detect_candlestick_pattern(df: pd.DataFrame):
     lower_wick = min(c["open"], c["close"]) - c["low"]
     upper_wick = c["high"] - max(c["open"], c["close"])
 
+    # Strong Bullish
     if c["close"] > c["open"] and p["close"] < p["open"] and c["close"] >= p["open"] and c["open"] <= p["close"]:
         return "Bullish", "Bullish Engulfing"
-    if lower_wick >= 2.0 * max(body, 0.002 * c["close"]) and upper_wick <= 0.35 * rng and c["close"] >= c["open"]:
+    if lower_wick >= 1.5 * max(body, 0.0015 * c["close"]) and upper_wick <= 0.45 * rng and c["close"] >= c["open"]:
         return "Bullish", "Bullish Hammer"
-    if c["close"] > c["open"] and (body / rng) >= 0.70:
-        return "Bullish", "Bullish Marubozu"
+    if c["close"] > c["open"] and (body / rng) >= 0.55:
+        return "Bullish", "Strong Green Candle"
 
+    # Strong Bearish
     if c["close"] < c["open"] and p["close"] > p["open"] and c["close"] <= p["open"] and c["open"] >= p["close"]:
         return "Bearish", "Bearish Engulfing"
-    if upper_wick >= 2.0 * max(body, 0.002 * c["close"]) and lower_wick <= 0.35 * rng and c["close"] <= c["open"]:
+    if upper_wick >= 1.5 * max(body, 0.0015 * c["close"]) and lower_wick <= 0.45 * rng and c["close"] <= c["open"]:
         return "Bearish", "Shooting Star"
-    if c["close"] < c["open"] and (body / rng) >= 0.70:
-        return "Bearish", "Bearish Marubozu"
+    if c["close"] < c["open"] and (body / rng) >= 0.55:
+        return "Bearish", "Strong Red Candle"
+
+    # Relaxed momentum fallback
+    if c["close"] > c["open"] and c["close"] > p["high"]:
+        return "Bullish", "Higher Close Breakout"
+    if c["close"] < c["open"] and c["close"] < p["low"]:
+        return "Bearish", "Lower Close Breakdown"
+    if c["close"] > c["open"]:
+        return "Bullish", "Bullish Candle"
+    if c["close"] < c["open"]:
+        return "Bearish", "Bearish Candle"
 
     return "None", "None"
 
 def check_sr_and_false_breakout(df_15m: pd.DataFrame):
+    """Relaxed S/R check (1.0% tolerance) around PDH/PDL/PDC/Day Open."""
     if df_15m.empty or len(df_15m) < 5:
-        return False, "None", "None", False
+        return False, "No S/R", "Neutral", False
 
     last = df_15m.iloc[-1]
     last_day = last["dt"].date()
     today_df = df_15m[df_15m["dt"].dt.date == last_day]
     prev_df = df_15m[df_15m["dt"].dt.date < last_day]
     if today_df.empty or prev_df.empty:
-        return False, "None", "None", False
+        return False, "Today Range", "Neutral", False
 
     prev_day = prev_df.iloc[-1]["dt"].date()
     pday_df = prev_df[prev_df["dt"].dt.date == prev_day]
@@ -396,25 +412,30 @@ def check_sr_and_false_breakout(df_15m: pd.DataFrame):
     day_open = float(today_df.iloc[0]["open"])
 
     levels = {"PDH": pdh, "PDL": pdl, "PDC": pdc, "Day Open": day_open}
-    tol = 0.0035
+    tol = 0.01  # Relaxed from 0.0035 to 0.01 (1.0%)
+
+    best_lbl = "Near Range"
+    best_type = "Support" if last["close"] >= pdc else "Resistance"
+    best_dist = 999.0
 
     for lvl_name, lvl_val in levels.items():
         if lvl_val <= 0:
             continue
         dist = abs(last["close"] - lvl_val) / lvl_val
+        if dist < best_dist:
+            best_dist = dist
+            best_lbl = f"{lvl_name} ({round(lvl_val, 2)})"
+            best_type = "Support" if last["close"] >= lvl_val else "Resistance"
+
         near_level = (dist <= tol) or (last["low"] <= lvl_val <= last["high"])
-        if not near_level:
-            continue
+        if near_level:
+            is_false_up = (last["high"] > lvl_val) and (last["close"] < lvl_val) and (last["close"] > last["open"])
+            is_false_dn = (last["low"] < lvl_val) and (last["close"] > lvl_val) and (last["close"] < last["open"])
+            if is_false_up or is_false_dn:
+                return False, f"{lvl_name} (False)", "False", True
+            return True, f"{lvl_name} ({round(lvl_val, 2)})", best_type, False
 
-        is_false_up = (last["high"] > lvl_val) and (last["close"] <= lvl_val) and (last["close"] > last["open"])
-        is_false_dn = (last["low"] < lvl_val) and (last["close"] >= lvl_val) and (last["close"] < last["open"])
-        if is_false_up or is_false_dn:
-            return False, lvl_name, "False", True
-
-        sr_type = "Support" if last["close"] >= lvl_val else "Resistance"
-        return True, f"{lvl_name} ({round(lvl_val, 2)})", sr_type, False
-
-    return False, "None", "None", False
+    return False, best_lbl, best_type, False
 
 def check_5m_pullback_breakout(fyers, sym: str) -> bool:
     df_5m = fetch_fyers_history_df(fyers, sym, resolution="5", days_back=2)
@@ -423,24 +444,29 @@ def check_5m_pullback_breakout(fyers, sym: str) -> bool:
         return False
     prev = df_5m.iloc[-2]
     curr = df_5m.iloc[-1]
-    is_pullback = prev["close"] < prev["open"] or prev["low"] < df_5m.iloc[-3]["low"]
+    is_pullback = prev["close"] <= prev["open"] or prev["low"] <= df_5m.iloc[-3]["low"]
     is_high_break = curr["close"] > prev["high"] and curr["close"] > curr["open"]
     return bool(is_pullback and is_high_break)
 
-def compute_sentiment_score(direction: str, vol_ratio: float, rsi: float, sr_type: str, has_5m: bool, call_oi: int, put_oi: int):
-    score = 50.0
+def compute_sentiment_score(direction: str, vol_ratio: float, rsi: float, sr_type: str, has_5m: bool, call_oi: int, put_oi: int, on_sr: bool = False):
+    score = 45.0
+    if on_sr:
+        score += 10.0
     if vol_ratio >= 1.5:
         score += 15.0
-    elif vol_ratio >= 1.1:
+    elif vol_ratio >= 1.0:
         score += 8.0
+    elif vol_ratio >= 0.7:
+        score += 4.0
+
     if direction == "Bullish":
-        if rsi >= 55: score += 10.0
-        if sr_type == "Support": score += 10.0
-        if put_oi > call_oi: score += 10.0
+        if rsi >= 50: score += 10.0
+        if sr_type == "Support": score += 8.0
+        if put_oi > call_oi: score += 8.0
     elif direction == "Bearish":
-        if rsi <= 45: score += 10.0
-        if sr_type == "Resistance": score += 10.0
-        if call_oi > put_oi: score += 10.0
+        if rsi <= 50: score += 10.0
+        if sr_type == "Resistance": score += 8.0
+        if call_oi > put_oi: score += 8.0
     if has_5m:
         score += 5.0
     return min(round(score, 1), 99.0)
@@ -482,41 +508,47 @@ def fetch_global_markets():
     return pd.DataFrame(rows)
 
 # ---------------------------------------------------------------------------
-# 11. FAST PARALLEL 15M SCANNER FOR TAB 2 (FnO) & TAB 3 (NIFTY 500)
+# 11. TAB 2: FAST PARALLEL 15M LIVE SCANNER (F&O STOCKS — RELAXED)
 # ---------------------------------------------------------------------------
 def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
-    df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=6)
-    df = get_last_closed_candle_df(df, tf_minutes=15)
-    if df.empty or len(df) < 25:
+    df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=7)
+    # Use last closed candle if available; fallback to latest live candle if early
+    df_c = get_last_closed_candle_df(df, tf_minutes=15)
+    if df_c.empty or len(df_c) < 15:
+        df_c = df
+    if df_c.empty or len(df_c) < 15:
         return None
 
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
-    avg_vol = df["volume"].iloc[-21:-1].mean()
-    if avg_vol <= 0:
-        return None
-    vol_ratio = last["volume"] / avg_vol
-    if last["volume"] <= prev["volume"] or vol_ratio < 1.05:
+    last = df_c.iloc[-1]
+    prev = df_c.iloc[-2]
+    avg_vol = df_c["volume"].iloc[-21:-1].mean() if len(df_c) >= 22 else df_c["volume"].mean()
+    vol_ratio = (last["volume"] / avg_vol) if avg_vol and avg_vol > 0 else 1.0
+
+    # Relaxed volume condition: accept vol_ratio >= 0.75 (or rising volume)
+    if vol_ratio < 0.75 and last["volume"] < prev["volume"]:
         return None
 
-    direction, pattern = detect_candlestick_pattern(df)
+    direction, pattern = detect_candlestick_pattern(df_c)
     if direction == "None":
         return None
 
-    on_sr, lvl_str, sr_type, is_false = check_sr_and_false_breakout(df)
-    if not on_sr or is_false:
+    on_sr, lvl_str, sr_type, is_false = check_sr_and_false_breakout(df_c)
+    # Relaxed: skip ONLY clear false breakout, otherwise keep with S/R info
+    if is_false:
         return None
 
-    df["rsi"] = compute_rsi(df["close"], 14)
-    rsi_val = float(df.iloc[-1]["rsi"]) if pd.notna(df.iloc[-1]["rsi"]) else 50.0
+    df_c["rsi"] = compute_rsi(df_c["close"], 14)
+    rsi_val = float(df_c.iloc[-1]["rsi"]) if pd.notna(df_c.iloc[-1]["rsi"]) else 50.0
 
     call_oi, put_oi, oi_diff_side = (0, 0, "N/A")
     if is_fno:
         call_oi, put_oi, oi_diff_side = fetch_fno_option_oi(fyers, sym)
 
-    has_5m = check_5m_pullback_breakout(fyers, sym)
+    has_5m = False
+    if on_sr or vol_ratio >= 1.2:
+        has_5m = check_5m_pullback_breakout(fyers, sym)
 
-    score = compute_sentiment_score(direction, vol_ratio, rsi_val, sr_type, has_5m, call_oi, put_oi)
+    score = compute_sentiment_score(direction, vol_ratio, rsi_val, sr_type, has_5m, call_oi, put_oi, on_sr=on_sr)
     candle_ts = str(last["dt"].strftime("%Y-%m-%d %H:%M"))
 
     return {
@@ -538,24 +570,27 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
 
 def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, tab_label: str = ""):
     results = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    fetched_ok = 0
+    with ThreadPoolExecutor(max_workers=5) as ex:
         futures = {ex.submit(scan_single_stock_15m, fyers, s, is_fno): s for s in symbol_list}
         for fut in as_completed(futures):
             try:
                 res = fut.result()
                 if res is not None:
                     results.append(res)
+                    fetched_ok += 1
             except Exception:
                 continue
 
+    diag = f"स्कॅन केलेले स्टॉक्स: {len(symbol_list)} | अटी पूर्ण: {len(results)}"
     if not results:
-        return pd.DataFrame()
+        return pd.DataFrame(), diag
 
     df_out = pd.DataFrame(results).sort_values(by="Score", ascending=False).reset_index(drop=True)
 
     # Send Telegram alerts ONLY when send_tg=True AND auto_alert_enabled=True
     if send_tg and st.session_state.get("auto_alert_enabled", True):
-        for _, r in df_out.iterrows():
+        for _, r in df_out.head(10).iterrows():
             alert_key = (r["Stock"], r["Candle Time"], r["Pattern"])
             if alert_key not in st.session_state["sent_alerts_15m"]:
                 st.session_state["sent_alerts_15m"].add(alert_key)
@@ -574,54 +609,62 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
     cols = [
         "Sentiment",
         "Stock",
+        "LTP",
         "Call Writing (OI Chg)",
         "Put Writing (OI Chg)",
         "फरक (कोणत्या साईडला जास्त)",
         "Pattern",
         "S/R Level",
         "Volume",
+        "Vol Ratio",
         "Special 5m Setup",
     ]
-    return df_out[cols]
+    return df_out[cols], diag
 
 # ---------------------------------------------------------------------------
-# 12. TAB 4: F&O + NIFTY 500 DAILY TIMEFRAME (INVESTMENT / SWING SCAN)
+# 12. TAB 3: DAILY TIMEFRAME SCANNER (EVERY 15 MIN LIVE — RELAXED CONDITIONS)
 # ---------------------------------------------------------------------------
 def scan_daily_investment_stocks(fyers, stock_list, fno_set):
-    """Scans F&O + Nifty 500 stocks on Daily timeframe suitable for upcoming investment."""
+    """Scans F&O + Nifty 500 stocks on DAILY timeframe with relaxed conditions."""
     results = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futures = {ex.submit(fetch_fyers_history_df, fyers, s, "D", 150): s for s in stock_list}
+    data_ok = 0
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futures = {ex.submit(fetch_fyers_history_df, fyers, s, "D", 220): s for s in stock_list}
         for fut in as_completed(futures):
             sym = futures[fut]
             try:
                 df = fut.result()
-                if df.empty or len(df) < 55:
+                if df.empty or len(df) < 30:
                     continue
+                data_ok += 1
                 df["ema20"] = compute_ema(df["close"], 20)
                 df["ema50"] = compute_ema(df["close"], 50)
                 df["rsi"] = compute_rsi(df["close"], 14)
                 last = df.iloc[-1]
                 prev = df.iloc[-2]
-                avg_vol = df["volume"].iloc[-21:-1].mean()
-                vol_mult = (last["volume"] / avg_vol) if avg_vol > 0 else 1.0
+                avg_vol = df["volume"].iloc[-21:-1].mean() if len(df) >= 22 else df["volume"].mean()
+                vol_mult = (last["volume"] / avg_vol) if avg_vol and avg_vol > 0 else 1.0
                 direction, pattern = detect_candlestick_pattern(df)
                 chg_pct = ((last["close"] - prev["close"]) / prev["close"]) * 100.0 if prev["close"] else 0.0
+                rsi_val = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
 
-                # Daily Investment Filters: Healthy uptrend / breakout / strong RSI & EMA alignment
-                above_emas = last["close"] > last["ema20"] and last["ema20"] >= last["ema50"] * 0.99
-                good_rsi = 50 <= last["rsi"] <= 72
-                if above_emas and good_rsi and (chg_pct > 0.3 or direction == "Bullish"):
+                # Relaxed Daily Filters:
+                # 1) Price near or above EMA20 (>= 98% of EMA20) OR Bullish candle
+                # 2) RSI between 42 and 78
+                near_above_ema20 = last["close"] >= last["ema20"] * 0.98
+                good_rsi = 42 <= rsi_val <= 78
+                if good_rsi and (near_above_ema20 or direction == "Bullish" or chg_pct >= 0.0):
                     tag = "F&O" if sym in fno_set else "Nifty 500"
-                    score = round(min(99.0, 55.0 + (last["rsi"] - 48.0) + min(vol_mult * 7.0, 18.0)), 1)
+                    trend_lbl = "🟢 Strong Bullish" if (last["close"] > last["ema20"] and last["ema20"] >= last["ema50"]) else "🟡 Moderate Bullish / Watch"
+                    score = round(min(99.0, 50.0 + max(0, (rsi_val - 42.0)) * 0.8 + min(vol_mult * 8.0, 20.0) + (8.0 if last["close"] > last["ema20"] else 0.0)), 1)
                     results.append({
                         "Stock": sym,
                         "Category": tag,
-                        "Outlook (गुंतवणूक अंदाज)": "🟢 गुंतवणुकीसाठी योग्य (Strong Bullish)",
+                        "Outlook (गुंतवणूक अंदाज)": trend_lbl,
                         "Score %": score,
                         "Close": round(float(last["close"]), 2),
                         "Chg %": round(chg_pct, 2),
-                        "RSI (14)": round(float(last["rsi"]), 2),
+                        "RSI (14)": round(rsi_val, 2),
                         "EMA20": round(float(last["ema20"]), 2),
                         "EMA50": round(float(last["ema50"]), 2),
                         "Vol Mult": f"{vol_mult:.2f}x",
@@ -629,18 +672,19 @@ def scan_daily_investment_stocks(fyers, stock_list, fno_set):
                     })
             except Exception:
                 continue
+
+    diag = f"एकूण तपासलेले: {len(stock_list)} | Fyers डेटा मिळाला: {data_ok} | अटी पूर्ण: {len(results)}"
     if not results:
-        return pd.DataFrame()
-    return pd.DataFrame(results).sort_values(by="Score %", ascending=False).reset_index(drop=True)
+        return pd.DataFrame(), diag
+    return pd.DataFrame(results).sort_values(by="Score %", ascending=False).reset_index(drop=True), diag
 
 # ---------------------------------------------------------------------------
-# 13. TAB 5: STOCK-WISE NEWS TABLE FETCHER
+# 13. TAB 4: STOCK-WISE NEWS TABLE FETCHER
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=600)
 def fetch_stock_news_list(symbols_list):
     """Fetches latest news for each stock and returns a clean tabular list."""
     rows = []
-    # Fetch general market news first if no symbols, else fetch targeted news for top stocks
     targets = list(symbols_list)[:15]
     if not targets:
         url = "https://news.google.com/rss/search?q=NSE+BSE+Indian+stock+market+news&hl=en-IN&gl=IN&ceid=IN:en"
@@ -775,11 +819,10 @@ st.caption(f"Nifty 500: {len(n500_list)} | F&O: {len(fno_list)} | Nifty 500 (F&O
 # 15. VERTICALLY STACKED TABS
 # ---------------------------------------------------------------------------
 TAB_OPTIONS = [
-    "1️⃣ Nifty & BankNifty (15m Live + Candlestick + Auto Alert)",
-    "2️⃣ FnO Stocks (15m Auto Scan + S/R + OI Chg + Telegram)",
-    "3️⃣ Nifty 500 Stocks (15m Auto Scan + S/R + Telegram)",
-    "4️⃣ FnO + Nifty 500 Daily Analysis (गुंतवणुकीसाठी योग्य स्टॉक्स)",
-    "5️⃣ स्टॉक व त्यासंबंधी बातम्या (Stock News List)",
+    "1️⃣ Nifty & BankNifty (15m Live + Candlestick + Relaxed)",
+    "2️⃣ FnO Stocks (दर 15 मिनिटांनी Live Auto Scan + S/R + OI Chg)",
+    "3️⃣ Daily Timeframe Scan (F&O + Nifty 500 — दर 15 मिनिटांनी Live Auto Scan)",
+    "4️⃣ स्टॉक व त्यासंबंधी बातम्या (Stock News List)",
 ]
 selected_tab = st.radio("विभाग निवडा:", TAB_OPTIONS, index=1, label_visibility="collapsed")
 st.divider()
@@ -788,7 +831,7 @@ current_time_ist = now_ist()
 current_slot_15m = f"{current_time_ist.strftime('%Y-%m-%d %H:')}{(current_time_ist.minute // 15) * 15:02d}"
 
 # ---------------------------------------------------------------------------
-# TAB 1: NIFTY & BANKNIFTY 15M LIVE
+# TAB 1: NIFTY & BANKNIFTY 15M LIVE (RELAXED)
 # ---------------------------------------------------------------------------
 if selected_tab == TAB_OPTIONS[0]:
     st.subheader("1️⃣ Nifty & BankNifty (15m Live + Candlestick)")
@@ -799,20 +842,22 @@ if selected_tab == TAB_OPTIONS[0]:
             rows = []
             for name, sym in [("NIFTY 50", "NSE:NIFTY50-INDEX"), ("BANKNIFTY", "NSE:NIFTYBANK-INDEX")]:
                 df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=7)
-                df = get_last_closed_candle_df(df, 15)
-                if df.empty or len(df) < 25:
+                df_c = get_last_closed_candle_df(df, 15)
+                if df_c.empty or len(df_c) < 15:
+                    df_c = df
+                if df_c.empty or len(df_c) < 15:
                     rows.append({"Index": name, "LTP": 0, "RSI(14)": 0, "EMA20": 0, "Signal": "No Data", "Candle": "-"})
                     continue
-                df["rsi"] = compute_rsi(df["close"], 14)
-                df["ema20"] = compute_ema(df["close"], 20)
-                last = df.iloc[-1]
-                direction, pat = detect_candlestick_pattern(df)
-                signal = direction if direction != "None" else "Neutral"
+                df_c["rsi"] = compute_rsi(df_c["close"], 14)
+                df_c["ema20"] = compute_ema(df_c["close"], 20)
+                last = df_c.iloc[-1]
+                direction, pat = detect_candlestick_pattern(df_c)
+                signal = direction if direction != "None" else ("Bullish" if last["close"] >= last["ema20"] else "Bearish")
                 rows.append({
                     "Index": name,
                     "LTP": round(last["close"], 2),
-                    "RSI(14)": round(last["rsi"], 2),
-                    "EMA20": round(last["ema20"], 2),
+                    "RSI(14)": round(float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0, 2),
+                    "EMA20": round(float(last["ema20"]), 2),
                     "Signal": signal,
                     "Candle": pat if pat != "None" else "-",
                 })
@@ -820,11 +865,11 @@ if selected_tab == TAB_OPTIONS[0]:
             st.dataframe(res_df, use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------------------------
-# TAB 2: F&O STOCKS (15m ONLY, FIXED FILTERS, AUTO ALERT ON)
+# TAB 2: F&O STOCKS (15m LIVE AUTO SCAN EVERY 15 MIN — RELAXED)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[1]:
-    st.subheader("2️⃣ FnO Stocks — दर 15 मिनिटांनी ऑटो स्कॅनर (S/R + Volume + OI Chg)")
-    st.caption(f"फिक्स्ड नियम लागू: फक्त 15m क्लोज कॅण्डल | सपोर्ट/रेजिस्टन्स (PDH/PDL/Day Open/PDC) | फॉल्स ब्रेकआउट वगळलेले | वाढता व्हॉल्यूम | ऑटो अलर्ट: {'🟢 चालू' if st.session_state['auto_alert_enabled'] else '🔴 बंद'}")
+    st.subheader("2️⃣ FnO Stocks — दर 15 मिनिटांनी लाइव्ह ऑटो स्कॅनर (शिथिल अटी)")
+    st.caption(f"लाइव्ह मार्केट डेटा दर 15 मिनिटांनी स्कॅन होतो ({current_slot_15m} IST) | ऑटो अलर्ट: {'🟢 चालू' if st.session_state['auto_alert_enabled'] else '🔴 बंद'}")
 
     auto_run_t2 = fyers is not None and st.session_state["last_scan_slot_t2"] != current_slot_15m
     manual_t2 = st.button("🚀 आता पुन्हा FnO 15m स्कॅन करा (नो नोटिफिकेशन)")
@@ -834,88 +879,68 @@ elif selected_tab == TAB_OPTIONS[1]:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
             is_auto = bool(auto_run_t2 and not manual_t2)
-            with st.spinner("FnO स्टॉक्सचे 15m वेगवान स्कॅनिंग सुरू आहे..."):
-                st.session_state["t2_results_df"] = run_fast_15m_scan(
+            with st.spinner("FnO स्टॉक्सचे 15m वेगवान लाइव्ह स्कॅनिंग सुरू आहे..."):
+                df_res, diag = run_fast_15m_scan(
                     fyers, fno_list, is_fno=True, send_tg=is_auto, tab_label="FnO 15m"
                 )
+                st.session_state["t2_results_df"] = df_res
+                st.session_state["t2_diag"] = diag
                 if is_auto:
                     st.session_state["last_scan_slot_t2"] = current_slot_15m
+
+    if st.session_state.get("t2_diag"):
+        st.caption(st.session_state["t2_diag"])
 
     df_t2 = st.session_state["t2_results_df"]
     if not df_t2.empty:
         st.success(f"✅ {len(df_t2)} FnO स्टॉक्स सापडले (उतरत्या क्रमाने).")
         st.dataframe(df_t2, use_container_width=True, hide_index=True)
     else:
-        st.info("सध्या या 15m क्लोज कॅण्डलवर अटी पूर्ण करणारा कोणताही FnO स्टॉक आढळला नाही.")
+        st.info("सध्या या 15m स्लॉटमध्ये कोणताही FnO स्टॉक आढळला नाही.")
 
 # ---------------------------------------------------------------------------
-# TAB 3: NIFTY 500 STOCKS (15m ONLY, FIXED FILTERS, AUTO ALERT ON)
+# TAB 3: DAILY TIMEFRAME SCAN (F&O + NIFTY 500 — EVERY 15 MIN LIVE AUTO SCAN)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[2]:
-    st.subheader("3️⃣ Nifty 500 Stocks — दर 15 मिनिटांनी ऑटो स्कॅनर (S/R + Volume)")
-    st.caption(f"फिक्स्ड नियम लागू: फक्त 15m क्लोज कॅण्डल | सपोर्ट/रेजिस्टन्स (PDH/PDL/Day Open/PDC) | फॉल्स ब्रेकआउट वगळलेले | वाढता व्हॉल्यूम | ऑटो अलर्ट: {'🟢 चालू' if st.session_state['auto_alert_enabled'] else '🔴 बंद'}")
+    st.subheader("3️⃣ Daily Timeframe Scan (F&O + Nifty 500) — दर 15 मिनिटांनी लाइव्ह ऑटो स्कॅन")
+    st.caption(f"फक्त या टॅबमध्ये Daily Timeframe वर दर 15 मिनिटांनी लाइव्ह मार्केट डेटा स्कॅन होतो ({current_slot_15m} IST) | शिथिल अटी: RSI 42-78, EMA20 जवळ/वर किंवा Bullish कॅण्डल.")
 
     auto_run_t3 = fyers is not None and st.session_state["last_scan_slot_t3"] != current_slot_15m
-    manual_t3 = st.button("🚀 आता पुन्हा Nifty 500 15m स्कॅन करा (नो नोटिफिकेशन)")
+    manual_t3 = st.button("🔍 आता पुन्हा Daily Timeframe स्कॅन चालवा")
 
     if auto_run_t3 or manual_t3:
         if fyers is None:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
             is_auto = bool(auto_run_t3 and not manual_t3)
-            with st.spinner("Nifty 500 स्टॉक्सचे 15m वेगवान स्कॅनिंग सुरू आहे..."):
-                st.session_state["t3_results_df"] = run_fast_15m_scan(
-                    fyers, n500_list[:120], is_fno=False, send_tg=is_auto, tab_label="Nifty 500 15m"
+            with st.spinner("F&O + Nifty 500 चे Daily Timeframe लाइव्ह स्कॅनिंग सुरू आहे..."):
+                df_res, diag = scan_daily_investment_stocks(
+                    fyers, combined_fno_n500[:150], set(fno_list)
                 )
+                st.session_state["t3_results_df"] = df_res
+                st.session_state["t3_diag"] = diag
                 if is_auto:
                     st.session_state["last_scan_slot_t3"] = current_slot_15m
 
+    if st.session_state.get("t3_diag"):
+        st.caption(st.session_state["t3_diag"])
+
     df_t3 = st.session_state["t3_results_df"]
     if not df_t3.empty:
-        st.success(f"✅ {len(df_t3)} Nifty 500 स्टॉक्स सापडले (उतरत्या क्रमाने).")
+        st.success(f"✅ {len(df_t3)} स्टॉक्स (F&O + Nifty 500) Daily Timeframe वर आढळले!")
         st.dataframe(df_t3, use_container_width=True, hide_index=True)
     else:
-        st.info("सध्या या 15m क्लोज कॅण्डलवर अटी पूर्ण करणारा कोणताही Nifty 500 स्टॉक आढळला नाही.")
+        st.info("सध्या Daily Timeframe वर अटी पूर्ण करणारे स्टॉक्स आढळले नाहीत किंवा वरचे बटण दाबून पुन्हा तपासा.")
 
 # ---------------------------------------------------------------------------
-# TAB 4: F&O + NIFTY 500 DAILY TIMEFRAME (INVESTMENT SCAN)
+# TAB 4: STOCK-WISE NEWS LIST (TABULAR VIEW)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[3]:
-    st.subheader("4️⃣ FnO + Nifty 500 Daily Analysis (पुढच्या कालावधीसाठी गुंतवणूक)")
-    st.caption("हा टॅब FnO आणि Nifty 500 मधील स्टॉक्सचे Daily Timeframe वर स्कॅनिंग करून पुढच्या काही कालावधीसाठी गुंतवणुकीस योग्य स्टॉक्सची यादी देतो (3:15 ते 3:25 PM दरम्यान ऑटो स्कॅन होते).")
+    st.subheader("4️⃣ स्टॉक व त्यासंबंधी बातम्या (यादी स्वरूपात)")
+    st.caption("वरील स्कॅनमध्ये आढळलेले स्टॉक्स आणि त्यांच्या ताज्या बातम्या येथे यादी स्वरूपात दिसतील.")
 
-    now_hm = current_time_ist.hour * 60 + current_time_ist.minute
-    in_window = (15 * 60 + 15) <= now_hm <= (15 * 60 + 25)
-    auto_run_t4 = fyers is not None and in_window and st.session_state["last_scan_date_t4"] != today_str()
-    manual_t4 = st.button("🔍 आता FnO + Nifty 500 Daily Analysis चालवा")
-
-    if auto_run_t4 or manual_t4:
-        if fyers is None:
-            st.error("कृपया आधी Fyers Access Token सेट करा.")
-        else:
-            with st.spinner("FnO + Nifty 500 Daily Timeframe विश्लेषण सुरू आहे..."):
-                st.session_state["t4_results_df"] = scan_daily_investment_stocks(
-                    fyers, combined_fno_n500[:150], set(fno_list)
-                )
-                st.session_state["last_scan_date_t4"] = today_str()
-
-    df_t4 = st.session_state["t4_results_df"]
-    if not df_t4.empty:
-        st.success(f"✅ {len(df_t4)} स्टॉक्स (F&O + Nifty 500) पुढच्या कालावधीसाठी गुंतवणुकीस योग्य आढळले!")
-        st.dataframe(df_t4, use_container_width=True, hide_index=True)
-    else:
-        st.info("3:15 ते 3:25 PM दरम्यान आपोआप स्कॅन होईल किंवा वरील बटण दाबून कधीही तपासा.")
-
-# ---------------------------------------------------------------------------
-# TAB 5: STOCK-WISE NEWS LIST (TABULAR VIEW)
-# ---------------------------------------------------------------------------
-elif selected_tab == TAB_OPTIONS[4]:
-    st.subheader("5️⃣ स्टॉक व त्यासंबंधी बातम्या (यादी स्वरूपात)")
-    st.caption("वरील स्कॅनमध्ये आढळलेले स्टॉक्स (किंवा तुम्ही निवडलेले) आणि त्यांच्या ताज्या बातम्या येथे यादी स्वरूपात दिसतील.")
-
-    # Collect stocks from Tab 2, Tab 3, Tab 4 results
     detected_stocks = []
-    for k in ["t2_results_df", "t3_results_df", "t4_results_df"]:
+    for k in ["t2_results_df", "t3_results_df"]:
         tmp_df = st.session_state.get(k, pd.DataFrame())
         if isinstance(tmp_df, pd.DataFrame) and not tmp_df.empty and "Stock" in tmp_df.columns:
             detected_stocks.extend(tmp_df["Stock"].dropna().astype(str).tolist())
