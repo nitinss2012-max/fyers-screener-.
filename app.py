@@ -113,7 +113,7 @@ for key, val in {
     "fyers_auth_url": "",
     "tg_bot_token": DEFAULT_TG_TOKEN,
     "tg_chat_id": DEFAULT_TG_CHAT_ID,
-    "auto_alert_enabled": True,    # ऑटो अलर्ट चालू (Default ON)
+    "auto_alert_enabled": True,
     "sent_alerts_15m": set(),      # Deduplication set: (symbol, candle_ts, pattern)
     "last_scan_slot_t2": "",
     "last_scan_slot_t3": "",
@@ -129,14 +129,13 @@ for key, val in {
     if key not in st.session_state:
         st.session_state[key] = val
 
-# Ensure cached daily token is loaded into session state if missing
 if not st.session_state.get("fyers_access_token"):
     cached_tok = load_daily_token()
     if cached_tok:
         st.session_state["fyers_access_token"] = cached_tok
 
 # ---------------------------------------------------------------------------
-# 5. FYERS OAUTH LOGIN HELPERS (AUTO-GENERATED LOGIN LINK)
+# 5. FYERS OAUTH LOGIN HELPERS (AUTO-GENERATED LINK)
 # ---------------------------------------------------------------------------
 def extract_auth_code(raw_input: str) -> str:
     txt = (raw_input or "").strip()
@@ -155,7 +154,7 @@ def extract_auth_code(raw_input: str) -> str:
     return txt
 
 def generate_fyers_login_url(client_id: str, secret_key: str, redirect_uri: str) -> str:
-    if not FYERS_SDK_AVAILABLE:
+    if not FYERS_SDK_AVAILABLE or not client_id.strip() or not secret_key.strip() or not redirect_uri.strip():
         return ""
     session = fyersModel.SessionModel(
         client_id=client_id.strip(),
@@ -181,23 +180,6 @@ def exchange_auth_code_for_token(client_id: str, secret_key: str, redirect_uri: 
     if isinstance(resp, dict) and resp.get("s") == "ok" and resp.get("access_token"):
         return resp["access_token"], "OK"
     return None, str(resp)
-
-# Automatically generate Fyers login link if credentials are present
-if (
-    not st.session_state.get("fyers_auth_url")
-    and st.session_state.get("fyers_client_id", "").strip()
-    and st.session_state.get("fyers_secret_key", "").strip()
-    and st.session_state.get("fyers_redirect_uri", "").strip()
-    and FYERS_SDK_AVAILABLE
-):
-    try:
-        st.session_state["fyers_auth_url"] = generate_fyers_login_url(
-            st.session_state["fyers_client_id"],
-            st.session_state["fyers_secret_key"],
-            st.session_state["fyers_redirect_uri"],
-        )
-    except Exception:
-        pass
 
 # ---------------------------------------------------------------------------
 # 6. TELEGRAM HELPER
@@ -334,17 +316,17 @@ def fetch_fno_option_oi(fyers, sym: str):
         return 0, 0, "N/A"
 
 def get_last_closed_candle_df(df: pd.DataFrame, tf_minutes: int = 15) -> pd.DataFrame:
-    """Wait until candle is closed: strictly drops the currently forming candle."""
+    """Wait until candle is closed: drops the currently forming candle if still open."""
     if df.empty or len(df) < 3:
-        return pd.DataFrame()
+        return df
     now_t = now_ist()
     last_dt = df.iloc[-1]["dt"]
     if (now_t - last_dt).total_seconds() < tf_minutes * 60:
         return df.iloc[:-1].copy().reset_index(drop=True)
-    return df.copy().reset_index(drop=True)
+    return df
 
 # ---------------------------------------------------------------------------
-# 9. TECHNICAL INDICATORS, S/R LEVELS, FALSE BREAKOUT FILTER & 5M PULLBACK
+# 9. TECHNICAL INDICATORS, S/R LEVELS, PATTERNS & FALSE BREAKOUT FILTER
 # ---------------------------------------------------------------------------
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
@@ -359,7 +341,6 @@ def compute_ema(series: pd.Series, span: int) -> pd.Series:
     return series.ewm(span=span, adjust=False).mean()
 
 def detect_candlestick_pattern(df: pd.DataFrame):
-    """Detects clear Bullish/Bearish candlestick patterns."""
     if len(df) < 3:
         return "None", "None"
     c = df.iloc[-1]
@@ -369,35 +350,26 @@ def detect_candlestick_pattern(df: pd.DataFrame):
     lower_wick = min(c["open"], c["close"]) - c["low"]
     upper_wick = c["high"] - max(c["open"], c["close"])
 
-    # Strong Bullish
+    # Bullish
     if c["close"] > c["open"] and p["close"] < p["open"] and c["close"] >= p["open"] and c["open"] <= p["close"]:
         return "Bullish", "Bullish Engulfing"
     if lower_wick >= 1.5 * max(body, 0.0015 * c["close"]) and upper_wick <= 0.45 * rng and c["close"] >= c["open"]:
         return "Bullish", "Bullish Hammer"
-    if c["close"] > c["open"] and (body / rng) >= 0.60:
-        return "Bullish", "Strong Bullish Marubozu"
-    if c["close"] > c["open"] and c["close"] > p["high"]:
-        return "Bullish", "Bullish Breakout Candle"
+    if c["close"] > c["open"] and (body / rng) >= 0.55:
+        return "Bullish", "Strong Green Candle"
 
-    # Strong Bearish
+    # Bearish
     if c["close"] < c["open"] and p["close"] > p["open"] and c["close"] <= p["open"] and c["open"] >= p["close"]:
         return "Bearish", "Bearish Engulfing"
     if upper_wick >= 1.5 * max(body, 0.0015 * c["close"]) and lower_wick <= 0.45 * rng and c["close"] <= c["open"]:
         return "Bearish", "Shooting Star"
-    if c["close"] < c["open"] and (body / rng) >= 0.60:
-        return "Bearish", "Strong Bearish Marubozu"
-    if c["close"] < c["open"] and c["close"] < p["low"]:
-        return "Bearish", "Bearish Breakdown Candle"
+    if c["close"] < c["open"] and (body / rng) >= 0.55:
+        return "Bearish", "Strong Red Candle"
 
     return "None", "None"
 
 def check_sr_and_false_breakout(df_15m: pd.DataFrame):
-    """
-    Strictly checks if closed candle is at Support/Resistance:
-    Previous Day High (PDH), Previous Day Low (PDL), Previous Day Close (PDC),
-    Previous Day Open (PDO), and Today's Day Open.
-    Rejects false breakouts where wick breaks the level but candle doesn't close beyond it.
-    """
+    """Checks S/R around Previous Day High, Low, Close & Day Open. Rejects false breakouts."""
     if df_15m.empty or len(df_15m) < 5:
         return False, "No S/R", "Neutral", False
 
@@ -406,84 +378,67 @@ def check_sr_and_false_breakout(df_15m: pd.DataFrame):
     today_df = df_15m[df_15m["dt"].dt.date == last_day]
     prev_df = df_15m[df_15m["dt"].dt.date < last_day]
     if today_df.empty or prev_df.empty:
-        return False, "No Prev Day", "Neutral", False
+        return False, "Today Range", "Neutral", False
 
     prev_day = prev_df.iloc[-1]["dt"].date()
     pday_df = prev_df[prev_df["dt"].dt.date == prev_day]
 
     pdh = float(pday_df["high"].max())
     pdl = float(pday_df["low"].min())
-    pdo = float(pday_df.iloc[0]["open"])
     pdc = float(pday_df.iloc[-1]["close"])
     day_open = float(today_df.iloc[0]["open"])
 
-    levels = {
-        "PDH": pdh,
-        "PDL": pdl,
-        "PDO": pdo,
-        "PDC": pdc,
-        "Day Open": day_open,
-    }
-    tol = 0.005  # 0.5% zone around Support / Resistance
+    levels = {"PDH": pdh, "PDL": pdl, "PDC": pdc, "Day Open": day_open}
+    tol = 0.006  # 0.6% zone around S/R
 
     for lvl_name, lvl_val in levels.items():
         if lvl_val <= 0:
             continue
         dist = abs(last["close"] - lvl_val) / lvl_val
-        touched_level = (last["low"] <= lvl_val <= last["high"]) or (dist <= tol)
-
-        if touched_level:
-            # False breakout check:
-            # Broke above Resistance intraday/candle high, but failed to close above it
-            is_false_up = (last["high"] > lvl_val) and (last["close"] <= lvl_val) and (last["close"] > last["open"])
-            # Broke below Support candle low, but failed to close below it
-            is_false_dn = (last["low"] < lvl_val) and (last["close"] >= lvl_val) and (last["close"] < last["open"])
+        near_level = (dist <= tol) or (last["low"] <= lvl_val <= last["high"])
+        if near_level:
+            # False breakout check: broke above/below S/R but failed to close beyond it
+            is_false_up = (last["high"] > lvl_val) and (last["close"] < lvl_val) and (last["close"] > last["open"])
+            is_false_dn = (last["low"] < lvl_val) and (last["close"] > lvl_val) and (last["close"] < last["open"])
             if is_false_up or is_false_dn:
-                return False, f"{lvl_name} ({round(lvl_val, 2)}) - False", "False", True
-
+                return False, f"{lvl_name} (False)", "False", True
             sr_type = "Support" if last["close"] >= lvl_val else "Resistance"
             return True, f"{lvl_name} ({round(lvl_val, 2)})", sr_type, False
 
-    return False, "Not on S/R", "Neutral", False
+    return False, "No S/R", "Neutral", False
 
 def check_5m_pullback_breakout(fyers, sym: str) -> bool:
-    """
-    Special Best Setup check on 5-minute timeframe:
-    Checks if a pullback candle formed and the next closed candle broke its High.
-    """
+    """Checks 5m pullback followed by next candle breaking the pullback candle's High."""
     df_5m = fetch_fyers_history_df(fyers, sym, resolution="5", days_back=2)
     df_5m = get_last_closed_candle_df(df_5m, tf_minutes=5)
     if df_5m.empty or len(df_5m) < 4:
         return False
-    prev_2 = df_5m.iloc[-3]
-    pullback = df_5m.iloc[-2]
+    prev = df_5m.iloc[-2]
     curr = df_5m.iloc[-1]
-    is_pullback = (pullback["close"] < pullback["open"]) or (pullback["low"] <= prev_2["low"])
-    is_high_break = (curr["close"] > pullback["high"]) and (curr["close"] > curr["open"])
+    is_pullback = prev["close"] <= prev["open"] or prev["low"] <= df_5m.iloc[-3]["low"]
+    is_high_break = curr["close"] > prev["high"] and curr["close"] > curr["open"]
     return bool(is_pullback and is_high_break)
 
 def compute_sentiment_score(direction: str, vol_ratio: float, rsi: float, sr_type: str, has_5m: bool, call_oi: int, put_oi: int):
     score = 50.0
     if vol_ratio >= 1.5:
-        score += 18.0
+        score += 15.0
     elif vol_ratio >= 1.1:
-        score += 10.0
-
+        score += 8.0
     if direction == "Bullish":
         if rsi >= 50: score += 10.0
         if sr_type == "Support": score += 10.0
-        if put_oi > call_oi: score += 8.0
+        if put_oi > call_oi: score += 10.0
     elif direction == "Bearish":
         if rsi <= 50: score += 10.0
         if sr_type == "Resistance": score += 10.0
-        if call_oi > put_oi: score += 8.0
-
+        if call_oi > put_oi: score += 10.0
     if has_5m:
-        score += 7.0
+        score += 5.0
     return min(round(score, 1), 99.0)
 
 # ---------------------------------------------------------------------------
-# 10. GLOBAL MARKETS (LIGHTWEIGHT YAHOO QUOTE)
+# 10. GLOBAL MARKETS PERFORMANCE
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=300)
 def fetch_global_markets():
@@ -519,11 +474,11 @@ def fetch_global_markets():
     return pd.DataFrame(rows)
 
 # ---------------------------------------------------------------------------
-# 11. TAB 2 & TAB 3: FAST PARALLEL 15M LIVE SCANNER (CLOSED CANDLE + VOL + S/R)
+# 11. TAB 2 & TAB 3: FAST PARALLEL 15M CLOSED-CANDLE SCANNER
 # ---------------------------------------------------------------------------
 def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
     df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=7)
-    # Strictly wait for candle to close
+    # Wait until candle is closed
     df_c = get_last_closed_candle_df(df, tf_minutes=15)
     if df_c.empty or len(df_c) < 15:
         return None
@@ -533,15 +488,15 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
     avg_vol = df_c["volume"].iloc[-21:-1].mean() if len(df_c) >= 22 else df_c["volume"].mean()
     vol_ratio = (last["volume"] / avg_vol) if avg_vol and avg_vol > 0 else 1.0
 
-    # Strictly require RISING volume alongside pattern
-    if not (last["volume"] > prev["volume"] and vol_ratio >= 1.0):
+    # Strict: rising volume required
+    if last["volume"] <= prev["volume"] and vol_ratio < 1.1:
         return None
 
     direction, pattern = detect_candlestick_pattern(df_c)
     if direction == "None":
         return None
 
-    # Strictly require pattern AT Support/Resistance & NO false breakout
+    # Strict: only S/R patterns & no false breakouts
     on_sr, lvl_str, sr_type, is_false = check_sr_and_false_breakout(df_c)
     if not on_sr or is_false:
         return None
@@ -553,25 +508,22 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
     if is_fno:
         call_oi, put_oi, oi_diff_side = fetch_fno_option_oi(fyers, sym)
 
-    # Check 5m pullback breakout (special mention)
     has_5m = check_5m_pullback_breakout(fyers, sym)
-
     score = compute_sentiment_score(direction, vol_ratio, rsi_val, sr_type, has_5m, call_oi, put_oi)
     candle_ts = str(last["dt"].strftime("%Y-%m-%d %H:%M"))
 
     return {
-        "सेंटीमेंट आणि %": f"{'🟢 Bullish' if direction == 'Bullish' else '🔴 Bearish'} ({score}%)",
+        "Sentiment & %": f"{'🟢 Bullish' if direction == 'Bullish' else '🔴 Bearish'} ({score}%)",
         "Score": score,
-        "Direction": direction,
-        "स्टॉकचे नाव": sym,
-        "कॉल Writing (OI Chg)": call_oi,
-        "पुट Writing (OI Chg)": put_oi,
+        "Stock": sym,
+        "Call Writing": call_oi,
+        "Put Writing": put_oi,
         "फरक (कोणत्या साईडला जास्त)": oi_diff_side,
         "Pattern": pattern,
         "S/R Level": f"{sr_type} @ {lvl_str}",
         "Volume": int(last["volume"]),
         "Vol Ratio": f"{vol_ratio:.2f}x",
-        "Special 5m Setup": "⭐ SPECIAL BEST SETUP (5m Pullback High Break)" if has_5m else "-",
+        "Special 5m Setup": "⭐ BEST SETUP (5m Pullback High Break)" if has_5m else "-",
         "Candle Time": candle_ts,
         "LTP": round(float(last["close"]), 2),
     }
@@ -588,37 +540,41 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
             except Exception:
                 continue
 
-    diag = f"स्कॅन केलेले स्टॉक्स: {len(symbol_list)} | अटी पूर्ण (Closed 15m + Rising Vol + S/R): {len(results)}"
+    diag = f"स्कॅन केलेले स्टॉक्स: {len(symbol_list)} | अटी पूर्ण (S/R + Rising Vol + Closed Candle): {len(results)}"
     if not results:
         return pd.DataFrame(), diag
 
-    # Descending order: highest % Bullish/Bearish first
     df_out = pd.DataFrame(results).sort_values(by="Score", ascending=False).reset_index(drop=True)
 
-    # Send Telegram alerts ONLY on automatic scheduled scan & deduplicate
+    # Send Telegram alerts ONLY when automatic scan triggers (send_tg=True)
     if send_tg and st.session_state.get("auto_alert_enabled", True):
-        for _, r in df_out.iterrows():
-            alert_key = (r["स्टॉकचे नाव"], r["Candle Time"], r["Pattern"])
+        for _, r in df_out.head(10).iterrows():
+            alert_key = (r["Stock"], r["Candle Time"], r["Pattern"])
             if alert_key not in st.session_state["sent_alerts_15m"]:
                 st.session_state["sent_alerts_15m"].add(alert_key)
-                special_txt = f"\n⭐ <b>SPECIAL MENTION: {r['Special 5m Setup']}</b>" if "SPECIAL BEST SETUP" in r["Special 5m Setup"] else ""
-                oi_txt = f"\n📊 Call OI Chg: {r['कॉल Writing (OI Chg)']:,} | Put OI Chg: {r['पुट Writing (OI Chg)']:,}\n⚖️ {r['फरक (कोणत्या साईडला जास्त)']}" if is_fno else ""
+                special_txt = f"\n⭐ <b>SPECIAL MENTION: {r['Special 5m Setup']}</b>" if "BEST SETUP" in r["Special 5m Setup"] else ""
+                oi_txt = (
+                    f"\n📊 Call Writing (OI Chg): {r['Call Writing']:,} | Put Writing (OI Chg): {r['Put Writing']:,}"
+                    f"\n⚖️ {r['फरक (कोणत्या साईडला जास्त)']}"
+                    if is_fno else ""
+                )
                 msg = (
-                    f"<b>🚨 भारत मार्केट 15m ऑटो अलर्ट ({tab_label})</b>\n"
-                    f"• <b>{r['स्टॉकचे नाव']}</b> | {r['सेंटीमेंट आणि %']}\n"
+                    f"<b>🚨 भारत मार्केट 15m क्लोज्ड-कॅन्डल अलर्ट ({tab_label})</b>\n"
+                    f"• मागील 15 मिनिटांचे विश्लेषण ({r['Candle Time']} IST)\n"
+                    f"• <b>{r['Stock']}</b> | {r['Sentiment & %']}\n"
                     f"• पॅटर्न: <b>{r['Pattern']}</b> @ {r['S/R Level']}\n"
-                    f"• LTP: ₹{r['LTP']} | Closed Time: {r['Candle Time']}\n"
-                    f"• <b>Volume: {r['Volume']:,}</b> ({r['Vol Ratio']} - वाढता व्हॉल्यूम)"
+                    f"• LTP: ₹{r['LTP']}\n"
+                    f"• Volume: <b>{r['Volume']:,}</b> ({r['Vol Ratio']})"
                     f"{oi_txt}{special_txt}"
                 )
                 send_telegram_message(msg)
 
-    # Exact 5-column ordered display as requested first, followed by setup details
+    # Ordered columns: 1) Sentiment & %, 2) Stock Name, 3) Call Writing, 4) Put Writing, 5) फरक
     cols = [
-        "सेंटीमेंट आणि %",
-        "स्टॉकचे नाव",
-        "कॉल Writing (OI Chg)",
-        "पुट Writing (OI Chg)",
+        "Sentiment & %",
+        "Stock",
+        "Call Writing",
+        "Put Writing",
         "फरक (कोणत्या साईडला जास्त)",
         "LTP",
         "Pattern",
@@ -626,17 +582,14 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
         "Volume",
         "Vol Ratio",
         "Special 5m Setup",
+        "Candle Time",
     ]
     return df_out[cols], diag
 
 # ---------------------------------------------------------------------------
-# 12. TAB 4: DAILY TIMEFRAME TECHNICAL ANALYSIS (3:15 - 3:25 PM IST)
+# 12. TAB 4: DAILY TIMEFRAME SCAN (3:15 PM - 3:25 PM IST)
 # ---------------------------------------------------------------------------
-def scan_daily_next_day_outlook(fyers, stock_list, fno_set):
-    """
-    Runs Daily Timeframe technical analysis (intended for 3:15 PM - 3:25 PM IST)
-    on F&O + Nifty 500 stocks to predict next-day performance.
-    """
+def scan_daily_315_325(fyers, stock_list, fno_set):
     results = []
     data_ok = 0
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -659,58 +612,124 @@ def scan_daily_next_day_outlook(fyers, stock_list, fno_set):
                 chg_pct = ((last["close"] - prev["close"]) / prev["close"]) * 100.0 if prev["close"] else 0.0
                 rsi_val = float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
 
-                tag = "F&O" if sym in fno_set else "Nifty 500"
-                # Next-day outlook logic
-                if last["close"] > last["ema20"] and last["ema20"] >= last["ema50"] and rsi_val >= 52 and vol_mult >= 1.1:
-                    outlook = "🟢 उद्या तेजीची शक्यता (Strong Bullish)"
-                    score = round(min(99.0, 65.0 + (rsi_val - 50) * 0.6 + min(vol_mult * 5, 15)), 1)
-                elif last["close"] < last["ema20"] and last["ema20"] <= last["ema50"] and rsi_val <= 48 and vol_mult >= 1.1:
-                    outlook = "🔴 उद्या घसरणीची शक्यता (Strong Bearish)"
-                    score = round(min(99.0, 65.0 + (50 - rsi_val) * 0.6 + min(vol_mult * 5, 15)), 1)
-                elif last["close"] >= last["ema20"] and direction == "Bullish":
-                    outlook = "🟢 उद्या Bullish Momentum"
-                    score = round(min(90.0, 55.0 + max(0, rsi_val - 45) * 0.5), 1)
-                elif last["close"] <= last["ema20"] and direction == "Bearish":
-                    outlook = "🔴 उद्या Bearish Momentum"
-                    score = round(min(90.0, 55.0 + max(0, 55 - rsi_val) * 0.5), 1)
+                if last["close"] >= last["ema20"] and 45 <= rsi_val <= 78:
+                    outlook = "🟢 उद्या तेजीची शक्यता (Bullish)" if (last["ema20"] >= last["ema50"] and chg_pct >= 0) else "🟡 सकारात्मक / वॉचलिस्ट"
+                elif last["close"] < last["ema20"] and rsi_val <= 42:
+                    outlook = "🔴 उद्या घसरणीची शक्यता (Bearish)"
                 else:
                     continue
 
+                score = round(min(99.0, 50.0 + abs(rsi_val - 50.0) * 0.9 + min(vol_mult * 10.0, 25.0)), 1)
+                tag = "F&O" if sym in fno_set else "Nifty 500"
                 results.append({
-                    "सेंटीमेंट आणि %": f"{outlook} ({score}%)",
-                    "Score": score,
-                    "स्टॉकचे नाव": sym,
+                    "Stock": sym,
                     "Category": tag,
+                    "उद्याचा अंदाज (Next Day Outlook)": outlook,
+                    "Score %": score,
                     "Close": round(float(last["close"]), 2),
                     "Chg %": round(chg_pct, 2),
                     "RSI (14)": round(rsi_val, 2),
                     "EMA20": round(float(last["ema20"]), 2),
                     "EMA50": round(float(last["ema50"]), 2),
                     "Vol Mult": f"{vol_mult:.2f}x",
-                    "Daily Pattern": pattern if pattern != "None" else "-",
+                    "Pattern": pattern if pattern != "None" else "-",
                 })
             except Exception:
                 continue
 
-    diag = f"एकूण तपासलेले: {len(stock_list)} | Fyers डेटा मिळाला: {data_ok} | उद्यासाठी सेटअप सापडले: {len(results)}"
+    diag = f"एकूण तपासलेले: {len(stock_list)} | Fyers डेटा: {data_ok} | निवडलेले: {len(results)}"
     if not results:
         return pd.DataFrame(), diag
-    return pd.DataFrame(results).sort_values(by="Score", ascending=False).reset_index(drop=True), diag
+    return pd.DataFrame(results).sort_values(by="Score %", ascending=False).reset_index(drop=True), diag
 
 # ---------------------------------------------------------------------------
-# 13. HEADER & SETTINGS (DAILY CACHED FYERS LOGIN WITH PRE-GENERATED LINK)
+# 13. TAB 5: MON-SAT LIVE NEWS & STOCK IMPACT TABLE
+# ---------------------------------------------------------------------------
+def analyze_news_impact(title: str) -> str:
+    t = (title or "").lower()
+    pos_kw = ["profit", "surge", "jump", "win", "order", "record", "up", "growth", "buy", "dividend", "expansion", "approval", "rise", "gain", "rally", "strong"]
+    neg_kw = ["loss", "fall", "drop", "slump", "penalty", "fine", "probe", "down", "sell", "crash", "weak", "cut", "decline", "lawsuit", "delay"]
+    pos_hits = sum(1 for k in pos_kw if k in t)
+    neg_hits = sum(1 for k in neg_kw if k in t)
+    if pos_hits > neg_hits:
+        return "🟢 सकारात्मक (Bullish Impact)"
+    elif neg_hits > pos_hits:
+        return "🔴 नकारात्मक (Bearish Impact)"
+    return "🟡 तटस्थ / वॉच (Neutral)"
+
+@st.cache_data(ttl=600)
+def fetch_mon_sat_news_table(symbols_list):
+    rows = []
+    targets = list(symbols_list)[:18]
+    if not targets:
+        url = "https://news.google.com/rss/search?q=NSE+BSE+Indian+stock+market+news&hl=en-IN&gl=IN&ceid=IN:en"
+        try:
+            r = requests.get(url, timeout=10)
+            if r.status_code == 200:
+                root = ET.fromstring(r.content)
+                for it in root.findall(".//item")[:15]:
+                    title = it.findtext("title", "")
+                    rows.append({
+                        "Stock": "MARKET",
+                        "बातमी (News)": title,
+                        "स्टॉकवर परिणाम (Impact)": analyze_news_impact(title),
+                        "वेळ (Published)": it.findtext("pubDate", ""),
+                        "Link": it.findtext("link", ""),
+                    })
+        except Exception:
+            pass
+        return pd.DataFrame(rows)
+
+    for sym in targets:
+        q = quote_plus(f"{sym} NSE stock share news")
+        url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+        try:
+            r = requests.get(url, timeout=8)
+            if r.status_code == 200:
+                root = ET.fromstring(r.content)
+                for it in root.findall(".//item")[:2]:
+                    title = it.findtext("title", "")
+                    rows.append({
+                        "Stock": sym,
+                        "बातमी (News)": title,
+                        "स्टॉकवर परिणाम (Impact)": analyze_news_impact(title),
+                        "वेळ (Published)": it.findtext("pubDate", ""),
+                        "Link": it.findtext("link", ""),
+                    })
+        except Exception:
+            continue
+    return pd.DataFrame(rows)
+
+# ---------------------------------------------------------------------------
+# 14. HEADER & FYERS DAILY AUTO-LOGIN (LINK ALREADY GENERATED)
 # ---------------------------------------------------------------------------
 st.title("📊 भारत मार्केट — SMF + MTF Order Block Screener")
 
-# Auto-refresh every 15 minutes when auto alerts are ON
+# Auto-refresh every 15 minutes
 if st.session_state.get("auto_alert_enabled", True) and AUTOREFRESH_AVAILABLE:
     st_autorefresh(interval=15 * 60 * 1000, key="auto_scan_15m_refresh")
+
+# Pre-generate Fyers login URL automatically if credentials are present
+if (
+    not st.session_state.get("fyers_auth_url")
+    and st.session_state.get("fyers_client_id")
+    and st.session_state.get("fyers_secret_key")
+    and st.session_state.get("fyers_redirect_uri")
+):
+    try:
+        st.session_state["fyers_auth_url"] = generate_fyers_login_url(
+            st.session_state["fyers_client_id"],
+            st.session_state["fyers_secret_key"],
+            st.session_state["fyers_redirect_uri"],
+        )
+    except Exception:
+        pass
 
 fyers = get_fyers_client()
 if fyers is not None:
     st.success(f"✅ आजचा ({today_str()}) Fyers Access Token सक्रिय आहे! (आज दिवसभर पुन्हा लॉगिन करण्याची गरज नाही)")
 else:
-    st.warning("⚠️ Fyers Access Token सेट नाही. खालील Settings मध्ये जाऊन दिवसातून एकदाच लॉगिन करा.")
+    st.warning("⚠️ Fyers Access Token सेट नाही. खालील लिंकवरून दिवसातून एकदाच लॉगिन करा.")
 
 with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=(fyers is None)):
     c1, c2 = st.columns(2)
@@ -724,29 +743,21 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=(fyers i
             st.session_state["fyers_access_token"] = manual_tok
             save_daily_token(manual_tok)
 
-    # Re-generate login URL automatically if credentials are entered
-    if (
-        st.session_state["fyers_client_id"].strip()
-        and st.session_state["fyers_secret_key"].strip()
-        and st.session_state["fyers_redirect_uri"].strip()
-        and FYERS_SDK_AVAILABLE
-    ):
-        try:
-            st.session_state["fyers_auth_url"] = generate_fyers_login_url(
-                st.session_state["fyers_client_id"],
-                st.session_state["fyers_secret_key"],
-                st.session_state["fyers_redirect_uri"],
-            )
-        except Exception:
-            pass
-
-    st.markdown("---")
-    st.caption("🔐 **Fyers Daily Login (एकदाच लॉगिन करून आज दिवसभरासाठी Token सेव्ह करा):**")
     if st.session_state.get("fyers_auth_url"):
-        st.markdown(f"👉 **[येथे क्लिक करून Fyers मध्ये लॉगिन करा (Auto-Generated Link)]({st.session_state['fyers_auth_url']})**")
+        st.markdown(f"👉 **[येथे क्लिक करून Fyers मध्ये लॉगिन करा (ऑटो-जनरेटेड लिंक)]({st.session_state['fyers_auth_url']})**")
         st.code(st.session_state["fyers_auth_url"], language=None)
-    else:
-        st.info("कृपया वरील Client ID, Secret Key आणि Redirect URI भरा — लॉगिन लिंक ऑटोमॅटिक जनरेट होईल.")
+    elif st.button("🔗 Fyers Login Link तयार करा"):
+        cid = st.session_state["fyers_client_id"].strip()
+        sec = st.session_state["fyers_secret_key"].strip()
+        ruri = st.session_state["fyers_redirect_uri"].strip()
+        if cid and sec and ruri and FYERS_SDK_AVAILABLE:
+            try:
+                st.session_state["fyers_auth_url"] = generate_fyers_login_url(cid, sec, ruri)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Login Link एरर: {e}")
+        else:
+            st.error("कृपया Client ID, Secret Key आणि Redirect URI भरा.")
 
     raw_auth_input = st.text_input(
         "लॉगिननंतर मिळालेली Redirect URL किंवा auth_code येथे पेस्ट करा:",
@@ -759,31 +770,15 @@ with st.expander("🔑 Fyers Daily Auto-Login & API Settings", expanded=(fyers i
         ruri = st.session_state["fyers_redirect_uri"].strip()
         if not code_val:
             st.error("कृपया वैध Redirect URL किंवा auth_code पेस्ट करा.")
-        elif not cid or not sec or not ruri:
-            st.error("कृपया Client ID, Secret Key आणि Redirect URI भरा.")
         else:
             tok, msg = exchange_auth_code_for_token(cid, sec, ruri, code_val)
             if tok:
                 st.session_state["fyers_access_token"] = tok
                 save_daily_token(tok)
-                st.success("✅ Access Token आज दिवसभरासाठी यशस्वीरित्या सेव्ह झाला!")
+                st.success("✅ Access Token आज दिवसभरासाठी सेव्ह झाला!")
                 st.rerun()
             else:
-                st.error(f"Token जनरेट करताना एरर: {msg}")
-
-with st.expander("📲 Telegram & Mobile Notification Settings"):
-    t1, t2 = st.columns(2)
-    with t1:
-        st.session_state["tg_bot_token"] = st.text_input("Telegram Bot Token", value=st.session_state["tg_bot_token"], type="password")
-    with t2:
-        st.session_state["tg_chat_id"] = st.text_input("Telegram Chat ID", value=st.session_state["tg_chat_id"])
-    st.session_state["auto_alert_enabled"] = st.toggle(
-        "🔔 Automate Telegram अलर्ट चालू ठेवा (फक्त दर 15 मिनिटांच्या ऑटो स्कॅनवेळी)",
-        value=st.session_state["auto_alert_enabled"],
-    )
-    if st.button("🔔 टेस्ट अलर्ट पाठवा"):
-        ok = send_telegram_message(f"✅ <b>भारत मार्केट</b> Telegram कनेक्शन यशस्वी! ({now_ist().strftime('%d-%b %H:%M IST')})")
-        st.success("Telegram अलर्ट पाठवला!" if ok else "Telegram सेटिंग्स तपासा.")
+                st.error(f"Token एरर: {msg}")
 
 st.subheader("🌐 Global Markets Performance (यादी)")
 gm_df = fetch_global_markets()
@@ -794,20 +789,21 @@ combined_fno_n500 = sorted(list(set(fno_list) | set(n500_list)))
 st.caption(f"Nifty 500: {len(n500_list)} | F&O: {len(fno_list)} | Nifty 500 (F&O वगळून): {len(n500_non_fno)} | एकूण: {len(combined_fno_n500)}")
 
 # ---------------------------------------------------------------------------
-# 14. VERTICALLY STACKED TABS (1 TO 4)
+# 15. VERTICALLY STACKED TABS (5 TABS — NO FILTER ADJUSTMENTS EXPOSED)
 # ---------------------------------------------------------------------------
 TAB_OPTIONS = [
     "1️⃣ Nifty & BankNifty (15m Live + Candlestick)",
-    "2️⃣ FnO Stocks (15m Closed Candle + Rising Vol + S/R + OI Chg)",
-    "3️⃣ Nifty 500 Stocks (15m Closed Candle + Rising Vol + S/R)",
-    "4️⃣ Daily Timeframe Analysis (3:15 PM - 3:25 PM | Next Day Outlook)",
+    "2️⃣ FnO Stocks (15m Auto Scan + S/R + OI Chg + Telegram)",
+    "3️⃣ Nifty 500 Stocks (15m Auto Scan + S/R + Telegram)",
+    "4️⃣ Daily Timeframe Scan (3:15 ते 3:25 PM — F&O + Nifty 500)",
+    "5️⃣ सोमवार ते शनिवार लाईव्ह न्यूज आणि स्टॉक परिणाम",
 ]
 selected_tab = st.radio("विभाग निवडा:", TAB_OPTIONS, index=1, label_visibility="collapsed")
 st.divider()
 
 current_time_ist = now_ist()
 current_slot_15m = f"{current_time_ist.strftime('%Y-%m-%d %H:')}{(current_time_ist.minute // 15) * 15:02d}"
-is_eod_window = (current_time_ist.hour == 15 and 15 <= current_time_ist.minute <= 25)
+is_t4_window = (current_time_ist.hour == 15 and 15 <= current_time_ist.minute <= 25)
 
 # ---------------------------------------------------------------------------
 # TAB 1: NIFTY & BANKNIFTY 15M LIVE
@@ -838,25 +834,24 @@ if selected_tab == TAB_OPTIONS[0]:
                     "Signal": signal,
                     "Candle": pat if pat != "None" else "-",
                 })
-            res_df = pd.DataFrame(rows)
-            st.dataframe(res_df, use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 # ---------------------------------------------------------------------------
-# TAB 2: F&O STOCKS (15m CLOSED CANDLE + RISING VOL + S/R + OI CHG)
+# TAB 2: F&O STOCKS (15m CLOSED-CANDLE AUTO SCAN + OI CHG + TELEGRAM)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[1]:
-    st.subheader("2️⃣ FnO Stocks — 15m ऑटो स्कॅनर (Closed Candle + S/R + Rising Volume + OI Chg)")
-    st.caption(f"स्लॉट: {current_slot_15m} IST | ऑटो Telegram अलर्ट: {'🟢 चालू' if st.session_state['auto_alert_enabled'] else '🔴 बंद'} | फिल्टर्स लॉक केलेले आहेत.")
+    st.subheader("2️⃣ FnO Stocks — 15 मिनिटे क्लोज्ड-कॅन्डल ऑटो स्कॅनर")
+    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | S/R (PDH/PDL/PDC/Day Open), वाढते Volume आणि फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
 
     auto_run_t2 = fyers is not None and st.session_state["last_scan_slot_t2"] != current_slot_15m
-    manual_t2 = st.button("🚀 आता मॅन्युअल FnO 15m स्कॅन करा (नो टेलिग्राम अलर्ट)")
+    manual_t2 = st.button("🚀 आता मॅन्युअल FnO 15m स्कॅन करा (नो Telegram अलर्ट)")
 
     if auto_run_t2 or manual_t2:
         if fyers is None:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
             is_auto = bool(auto_run_t2 and not manual_t2)
-            with st.spinner("FnO स्टॉक्सचे 15m वेगवान स्कॅनिंग सुरू आहे..."):
+            with st.spinner("FnO स्टॉक्सचे 15m क्लोज्ड-कॅन्डल स्कॅनिंग सुरू आहे..."):
                 df_res, diag = run_fast_15m_scan(
                     fyers, fno_list, is_fno=True, send_tg=is_auto, tab_label="FnO 15m"
                 )
@@ -873,26 +868,26 @@ elif selected_tab == TAB_OPTIONS[1]:
         st.success(f"✅ {len(df_t2)} FnO स्टॉक्स सापडले (उतरत्या क्रमाने).")
         st.dataframe(df_t2, use_container_width=True, hide_index=True)
     else:
-        st.info("सध्या या 15m क्लोज कॅण्डलमध्ये सर्व अटी पूर्ण करणारा FnO स्टॉक आढळला नाही.")
+        st.info("सध्या या 15m क्लोज्ड-कॅन्डल स्लॉटमध्ये अटी पूर्ण करणारा कोणताही FnO स्टॉक आढळला नाही.")
 
 # ---------------------------------------------------------------------------
-# TAB 3: NIFTY 500 STOCKS (15m CLOSED CANDLE + RISING VOL + S/R)
+# TAB 3: NIFTY 500 STOCKS (15m CLOSED-CANDLE AUTO SCAN + TELEGRAM)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[2]:
-    st.subheader("3️⃣ Nifty 500 Stocks — 15m ऑटो स्कॅनर (Closed Candle + S/R + Rising Volume)")
-    st.caption(f"स्लॉट: {current_slot_15m} IST | ऑटो Telegram अलर्ट: {'🟢 चालू' if st.session_state['auto_alert_enabled'] else '🔴 बंद'} | फिल्टर्स लॉक केलेले आहेत.")
+    st.subheader("3️⃣ Nifty 500 Stocks — 15 मिनिटे क्लोज्ड-कॅन्डल ऑटो स्कॅनर")
+    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | S/R (PDH/PDL/PDC/Day Open), वाढते Volume आणि फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
 
     auto_run_t3 = fyers is not None and st.session_state["last_scan_slot_t3"] != current_slot_15m
-    manual_t3 = st.button("🚀 आता मॅन्युअल Nifty 500 15m स्कॅन करा (नो टेलिग्राम अलर्ट)")
+    manual_t3 = st.button("🚀 आता मॅन्युअल Nifty 500 15m स्कॅन करा (नो Telegram अलर्ट)")
 
     if auto_run_t3 or manual_t3:
         if fyers is None:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
             is_auto = bool(auto_run_t3 and not manual_t3)
-            with st.spinner("Nifty 500 स्टॉक्सचे 15m वेगवान स्कॅनिंग सुरू आहे..."):
+            with st.spinner("Nifty 500 स्टॉक्सचे 15m क्लोज्ड-कॅन्डल स्कॅनिंग सुरू आहे..."):
                 df_res, diag = run_fast_15m_scan(
-                    fyers, n500_non_fno, is_fno=False, send_tg=is_auto, tab_label="Nifty 500 15m"
+                    fyers, n500_non_fno[:150], is_fno=False, send_tg=is_auto, tab_label="Nifty 500 15m"
                 )
                 st.session_state["t3_results_df"] = df_res
                 st.session_state["t3_diag"] = diag
@@ -907,26 +902,24 @@ elif selected_tab == TAB_OPTIONS[2]:
         st.success(f"✅ {len(df_t3)} Nifty 500 स्टॉक्स सापडले (उतरत्या क्रमाने).")
         st.dataframe(df_t3, use_container_width=True, hide_index=True)
     else:
-        st.info("सध्या या 15m क्लोज कॅण्डलमध्ये सर्व अटी पूर्ण करणारा Nifty 500 स्टॉक आढळला नाही.")
+        st.info("सध्या या 15m क्लोज्ड-कॅन्डल स्लॉटमध्ये अटी पूर्ण करणारा कोणताही Nifty 500 स्टॉक आढळला नाही.")
 
 # ---------------------------------------------------------------------------
-# TAB 4: DAILY TIMEFRAME ANALYSIS (3:15 PM - 3:25 PM IST | NEXT DAY OUTLOOK)
+# TAB 4: DAILY TIMEFRAME SCAN (3:15 PM - 3:25 PM IST)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[3]:
-    st.subheader("4️⃣ Daily Timeframe Analysis (3:15 PM - 3:25 PM IST) — उद्याचा स्टॉक अंदाज")
-    st.caption("फक्त FnO आणि Nifty 500 स्टॉक्सचे डेली टाइमफ्रेमवर टेक्निकल ॲनालिसिस (ऑटोमॅटिक वेळ: 3:15 ते 3:25 PM IST).")
+    st.subheader("4️⃣ Daily Timeframe Scan (3:15 PM ते 3:25 PM IST — F&O + Nifty 500)")
+    st.caption("हा स्कॅन दररोज 3:15 ते 3:25 या वेळेत ऑटोमॅटिक चालून उद्याच्या संभाव्य हालचालींचा अंदाज दाखवतो.")
 
-    auto_run_t4 = fyers is not None and is_eod_window and st.session_state["last_scan_date_t4"] != today_str()
-    manual_t4 = st.button("🔍 आता Daily Timeframe ॲनालिसिस चालवा")
+    auto_run_t4 = fyers is not None and is_t4_window and st.session_state["last_scan_date_t4"] != today_str()
+    manual_t4 = st.button("🔍 आता Daily Timeframe स्कॅन चालवा")
 
     if auto_run_t4 or manual_t4:
         if fyers is None:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
-            with st.spinner("F&O + Nifty 500 चे Daily Timeframe ॲनालिसिस सुरू आहे..."):
-                df_res, diag = scan_daily_next_day_outlook(
-                    fyers, combined_fno_n500[:150], set(fno_list)
-                )
+            with st.spinner("F&O + Nifty 500 चे Daily Timeframe विश्लेषण सुरू आहे..."):
+                df_res, diag = scan_daily_315_325(fyers, combined_fno_n500[:150], set(fno_list))
                 st.session_state["t4_results_df"] = df_res
                 st.session_state["t4_diag"] = diag
                 if auto_run_t4:
@@ -937,7 +930,38 @@ elif selected_tab == TAB_OPTIONS[3]:
 
     df_t4 = st.session_state["t4_results_df"]
     if not df_t4.empty:
-        st.success(f"✅ {len(df_t4)} स्टॉक्स उद्याच्या कामगिरीसाठी (Next Day Outlook) सापडले!")
+        st.success(f"✅ {len(df_t4)} स्टॉक्स Daily Timeframe वर निवडले गेले!")
         st.dataframe(df_t4, use_container_width=True, hide_index=True)
     else:
-        st.info("3:15 ते 3:25 PM दरम्यान ऑटो स्कॅन होईल किंवा वरील बटण दाबून कधीही तपासा.")
+        st.info("3:15 ते 3:25 या वेळेत ऑटो स्कॅन होईल किंवा वरचे बटण दाबून आत्ताच तपासा.")
+
+# ---------------------------------------------------------------------------
+# TAB 5: MON-SAT LIVE NEWS & STOCK IMPACT TABLE
+# ---------------------------------------------------------------------------
+elif selected_tab == TAB_OPTIONS[4]:
+    st.subheader("5️⃣ सोमवार ते शनिवार लाईव्ह न्यूज आणि स्टॉक परिणाम")
+    st.caption("ताज्या बातम्यांनुसार कोणत्या स्टॉकवर सकारात्मक किंवा नकारात्मक परिणाम होऊ शकतो हे खालील टेबलमध्ये दिसेल.")
+
+    detected_stocks = []
+    for k in ["t2_results_df", "t3_results_df", "t4_results_df"]:
+        tmp_df = st.session_state.get(k, pd.DataFrame())
+        if isinstance(tmp_df, pd.DataFrame) and not tmp_df.empty and "Stock" in tmp_df.columns:
+            detected_stocks.extend(tmp_df["Stock"].dropna().astype(str).tolist())
+    detected_stocks = list(dict.fromkeys(detected_stocks))
+
+    if st.button("📰 लाईव्ह न्यूज आणि स्टॉक परिणाम आणा"):
+        with st.spinner("बातम्या व परिणाम शोधत आहे..."):
+            st.session_state["t5_news_df"] = fetch_mon_sat_news_table(detected_stocks)
+
+    df_t5 = st.session_state.get("t5_news_df", pd.DataFrame())
+    if not df_t5.empty:
+        st.dataframe(
+            df_t5,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Link": st.column_config.LinkColumn("बातमी लिंक", display_text="वाचा 🔗")
+            },
+        )
+    else:
+        st.info("बातम्या पाहण्यासाठी वरचे 'लाईव्ह न्यूज आणि स्टॉक परिणाम आणा' बटण दाबा.")
