@@ -601,20 +601,13 @@ def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, ta
             alert_key = (r["स्टॉकचे नाव"], r["Candle Time"], r["Pattern"])
             if alert_key not in st.session_state["sent_alerts_15m"]:
                 st.session_state["sent_alerts_15m"].add(alert_key)
-                special_txt = f"
-⭐ <b>SPECIAL MENTION: {r['Special 5m Setup']}</b>" if "SPECIAL BEST SETUP" in r["Special 5m Setup"] else ""
-                oi_txt = f"
-📊 Call OI Chg: {r['कॉल Writing (OI Chg)']:,} | Put OI Chg: {r['पुट Writing (OI Chg)']:,}
-⚖️ {r['फरक (कोणत्या साईडला जास्त)']}" if is_fno else ""
+                special_txt = f"\n⭐ <b>SPECIAL MENTION: {r['Special 5m Setup']}</b>" if "SPECIAL BEST SETUP" in r["Special 5m Setup"] else ""
+                oi_txt = f"\n📊 Call OI Chg: {r['कॉल Writing (OI Chg)']:,} | Put OI Chg: {r['पुट Writing (OI Chg)']:,}\n⚖️ {r['फरक (कोणत्या साईडला जास्त)']}" if is_fno else ""
                 msg = (
-                    f"<b>🚨 भारत मार्केट 15m ऑटो अलर्ट ({tab_label})</b>
-"
-                    f"• <b>{r['स्टॉकचे नाव']}</b> | {r['सेंटीमेंट आणि %']}
-"
-                    f"• पॅटर्न: <b>{r['Pattern']}</b> @ {r['S/R Level']}
-"
-                    f"• LTP: ₹{r['LTP']} | Closed Time: {r['Candle Time']}
-"
+                    f"<b>🚨 भारत मार्केट 15m ऑटो अलर्ट ({tab_label})</b>\n"
+                    f"• <b>{r['स्टॉकचे नाव']}</b> | {r['सेंटीमेंट आणि %']}\n"
+                    f"• पॅटर्न: <b>{r['Pattern']}</b> @ {r['S/R Level']}\n"
+                    f"• LTP: ₹{r['LTP']} | Closed Time: {r['Candle Time']}\n"
                     f"• <b>Volume: {r['Volume']:,}</b> ({r['Vol Ratio']} - वाढता व्हॉल्यूम)"
                     f"{oi_txt}{special_txt}"
                 )
