@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import os
 import json
+import time
 import requests
 import pandas as pd
 import numpy as np
@@ -123,9 +124,11 @@ for key, val in {
     "t3_results_df": pd.DataFrame(),
     "t4_results_df": pd.DataFrame(),
     "t5_news_df": pd.DataFrame(),
+    "t6_pullback_df": pd.DataFrame(),
     "t2_diag": "",
     "t3_diag": "",
     "t4_diag": "",
+    "t6_diag": "",
 }.items():
     if key not in st.session_state:
         st.session_state[key] = val
@@ -712,7 +715,115 @@ def fetch_mon_sat_news_table(symbols_list):
     return pd.DataFrame(rows)
 
 # ---------------------------------------------------------------------------
-# 14. HEADER & FYERS DAILY AUTO-LOGIN (LINK ALREADY GENERATED)
+# 14. TAB 6: YESTERDAY RED + TODAY GREEN PULLBACK SCANNER (DAILY + LIVE)
+# ---------------------------------------------------------------------------
+def scan_yesterday_red_today_green_pullback(fyers, stock_list, fno_set, apply_ema_filter: bool = True, require_reclaim: bool = False):
+    """Finds stocks where yesterday's daily candle was RED and today's live candle is GREEN (pullback)."""
+    st.session_state["last_fyers_error"] = ""
+    f_symbols = [clean_symbol_to_fyers(s) for s in stock_list]
+
+    # 1. Batch live quotes (50 symbols per call)
+    live_map = {}
+    for i in range(0, len(f_symbols), 50):
+        chunk = f_symbols[i:i + 50]
+        try:
+            q = fyers.quotes({"symbols": ",".join(chunk)})
+            if isinstance(q, dict) and q.get("s") == "ok":
+                for item in q.get("d", []):
+                    v = item.get("v", {})
+                    live_map[item.get("n", "")] = v
+            elif isinstance(q, dict):
+                st.session_state["last_fyers_error"] = str(q.get("message") or q)
+        except Exception as e:
+            st.session_state["last_fyers_error"] = f"Quotes Error: {e}"
+        time.sleep(0.2)
+
+    # 2. Historical daily candles + filter
+    results = []
+    data_ok = 0
+    today_date = now_ist().date()
+
+    def _check_one(sym: str):
+        f_sym = clean_symbol_to_fyers(sym)
+        live = live_map.get(f_sym)
+        if not live:
+            return None, False
+
+        today_open = live.get("open_price")
+        today_ltp = live.get("lp")
+        if today_open is None or today_ltp is None:
+            return None, False
+
+        df = fetch_fyers_history_df(fyers, f_sym, resolution="D", days_back=95)
+        if df.empty or len(df) < 55:
+            return None, False
+
+        # जर history मध्ये आजची अपूर्ण कॅन्डल आली असेल तर तिला वगळून कालची शेवटची पूर्ण कॅन्डल घ्या
+        if df.iloc[-1]["dt"].date() >= today_date and len(df) >= 2:
+            hist_df = df.iloc[:-1].copy().reset_index(drop=True)
+        else:
+            hist_df = df
+
+        if len(hist_df) < 55:
+            return None, True
+
+        prev = hist_df.iloc[-1]
+        prev_open, prev_close = float(prev["open"]), float(prev["close"])
+        was_red_yesterday = prev_close < prev_open
+        is_green_today = float(today_ltp) > float(today_open)
+
+        if not (was_red_yesterday and is_green_today):
+            return None, True
+
+        reclaimed_prev_close = float(today_ltp) > prev_close
+        if require_reclaim and not reclaimed_prev_close:
+            return None, True
+
+        closes = pd.concat([hist_df["close"], pd.Series([float(today_ltp)])], ignore_index=True)
+        ema_20 = float(compute_ema(closes, 20).iloc[-1])
+        ema_50 = float(compute_ema(closes, 50).iloc[-1])
+
+        if apply_ema_filter and not (float(today_ltp) > ema_50 and ema_20 >= ema_50 * 0.99):
+            return None, True
+
+        chg_from_prev_close = ((float(today_ltp) - prev_close) / prev_close * 100.0) if prev_close else 0.0
+        intraday_chg = ((float(today_ltp) - float(today_open)) / float(today_open) * 100.0) if today_open else 0.0
+        tag = "F&O" if sym in fno_set else "Nifty 500"
+
+        return {
+            "Stock": sym,
+            "Category": tag,
+            "Prev Close": round(prev_close, 2),
+            "Today Open": round(float(today_open), 2),
+            "LTP": round(float(today_ltp), 2),
+            "Today Green %": round(intraday_chg, 2),
+            "Chg vs Prev Close %": round(chg_from_prev_close, 2),
+            "Reclaimed Prev Close": "✅ होय" if reclaimed_prev_close else "⏳ नाही",
+            "EMA 20": round(ema_20, 2),
+            "EMA 50": round(ema_50, 2),
+            "Prev Date": prev["dt"].strftime("%Y-%m-%d"),
+        }, True
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futures = {ex.submit(_check_one, s): s for s in stock_list}
+        for fut in as_completed(futures):
+            try:
+                res, ok = fut.result()
+                if ok:
+                    data_ok += 1
+                if res is not None:
+                    results.append(res)
+            except Exception:
+                continue
+
+    diag = f"एकूण तपासलेले: {len(stock_list)} | Fyers डेटा: {data_ok} | Pullback सापडलेले: {len(results)}"
+    if not results:
+        return pd.DataFrame(), diag
+    df_out = pd.DataFrame(results).sort_values(by="Today Green %", ascending=False).reset_index(drop=True)
+    return df_out, diag
+
+# ---------------------------------------------------------------------------
+# 15. HEADER & FYERS DAILY AUTO-LOGIN (LINK ALREADY GENERATED)
 # ---------------------------------------------------------------------------
 st.title("📊 भारत मार्केट — SMF + MTF Order Block Screener")
 
@@ -798,7 +909,7 @@ combined_fno_n500 = sorted(list(set(fno_list) | set(n500_list)))
 st.caption(f"Nifty 500: {len(n500_list)} | F&O: {len(fno_list)} | Nifty 500 (F&O वगळून): {len(n500_non_fno)} | एकूण: {len(combined_fno_n500)}")
 
 # ---------------------------------------------------------------------------
-# 15. VERTICALLY STACKED TABS (5 TABS — NO FILTER ADJUSTMENTS EXPOSED)
+# 16. VERTICALLY STACKED TABS (6 TABS)
 # ---------------------------------------------------------------------------
 TAB_OPTIONS = [
     "1️⃣ Nifty & BankNifty (15m Live + Candlestick)",
@@ -806,6 +917,7 @@ TAB_OPTIONS = [
     "3️⃣ Nifty 500 Stocks (15m Auto Scan + S/R + Telegram)",
     "4️⃣ Daily Timeframe Scan (3:15 ते 3:25 PM — F&O + Nifty 500)",
     "5️⃣ सोमवार ते शनिवार लाईव्ह न्यूज आणि स्टॉक परिणाम",
+    "6️⃣ काल रेड + आज ग्रीन Pullback (Daily + Live)",
 ]
 selected_tab = st.radio("विभाग निवडा:", TAB_OPTIONS, index=1, label_visibility="collapsed")
 st.divider()
@@ -961,7 +1073,7 @@ elif selected_tab == TAB_OPTIONS[4]:
     st.caption("ताज्या बातम्यांनुसार कोणत्या स्टॉकवर सकारात्मक किंवा नकारात्मक परिणाम होऊ शकतो हे खालील टेबलमध्ये दिसेल.")
 
     detected_stocks = []
-    for k in ["t2_results_df", "t3_results_df", "t4_results_df"]:
+    for k in ["t2_results_df", "t3_results_df", "t4_results_df", "t6_pullback_df"]:
         tmp_df = st.session_state.get(k, pd.DataFrame())
         if isinstance(tmp_df, pd.DataFrame) and not tmp_df.empty and "Stock" in tmp_df.columns:
             detected_stocks.extend(tmp_df["Stock"].dropna().astype(str).tolist())
@@ -983,3 +1095,56 @@ elif selected_tab == TAB_OPTIONS[4]:
         )
     else:
         st.info("बातम्या पाहण्यासाठी वरचे 'लाईव्ह न्यूज आणि स्टॉक परिणाम आणा' बटण दाबा.")
+
+# ---------------------------------------------------------------------------
+# TAB 6: YESTERDAY RED + TODAY GREEN PULLBACK SCANNER (DAILY + LIVE)
+# ---------------------------------------------------------------------------
+elif selected_tab == TAB_OPTIONS[5]:
+    st.subheader("6️⃣ काल रेड + आज ग्रीन Pullback (Daily + Live)")
+    st.caption("कालची डेली कॅन्डल रेड (Prev Close < Prev Open) आणि आजची लाईव्ह कॅन्डल ग्रीन (LTP > Today Open) असलेले स्टॉक्स शोधा.")
+
+    col_u, col_f1, col_f2 = st.columns(3)
+    with col_u:
+        universe_choice = st.selectbox(
+            "कोणती यादी स्कॅन करायची?",
+            ["F&O Stocks", "Nifty 500 Stocks", "F&O + Nifty 500 (एकत्र)"],
+            index=0,
+        )
+    with col_f1:
+        apply_ema_filter = st.checkbox("EMA Trend Filter (LTP > EMA50 & EMA20 ≥ EMA50×0.99)", value=True)
+    with col_f2:
+        require_reclaim = st.checkbox("फक्त कालच्या Close च्या वर असलेले (Reclaimed)", value=False)
+
+    if universe_choice == "F&O Stocks":
+        target_list = fno_list
+    elif universe_choice == "Nifty 500 Stocks":
+        target_list = n500_list[:200]
+    else:
+        target_list = combined_fno_n500[:200]
+
+    if st.button("🚀 Pullback स्टॉक्स स्कॅन करा"):
+        if fyers is None:
+            st.error("कृपया आधी Fyers Access Token सेट करा.")
+        else:
+            with st.spinner(f"{len(target_list)} स्टॉक्सवर Pullback स्कॅन सुरू आहे (Daily History + Live Quotes)..."):
+                df_t6, diag_t6 = scan_yesterday_red_today_green_pullback(
+                    fyers,
+                    target_list,
+                    set(fno_list),
+                    apply_ema_filter=apply_ema_filter,
+                    require_reclaim=require_reclaim,
+                )
+                st.session_state["t6_pullback_df"] = df_t6
+                st.session_state["t6_diag"] = diag_t6
+
+    if st.session_state.get("t6_diag"):
+        st.caption(st.session_state["t6_diag"])
+    if st.session_state.get("last_fyers_error"):
+        st.error(f"Fyers API Error: {st.session_state['last_fyers_error']}")
+
+    df_t6_show = st.session_state.get("t6_pullback_df", pd.DataFrame())
+    if not df_t6_show.empty:
+        st.success(f"✅ {len(df_t6_show)} Pullback स्टॉक्स सापडले!")
+        st.dataframe(df_t6_show, use_container_width=True, hide_index=True)
+    else:
+        st.info("रिझल्ट पाहण्यासाठी वरचे '🚀 Pullback स्टॉक्स स्कॅन करा' बटण दाबा.")
