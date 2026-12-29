@@ -715,10 +715,17 @@ def fetch_mon_sat_news_table(symbols_list):
     return pd.DataFrame(rows)
 
 # ---------------------------------------------------------------------------
-# 14. TAB 6: YESTERDAY RED + TODAY GREEN PULLBACK SCANNER (DAILY + LIVE)
+# 14. TAB 6: YESTERDAY RED + TODAY GREEN PULLBACK SCANNER (1 DAY & 1 MONTH)
 # ---------------------------------------------------------------------------
-def scan_yesterday_red_today_green_pullback(fyers, stock_list, fno_set, apply_ema_filter: bool = True, require_reclaim: bool = False):
-    """Finds stocks where yesterday's daily candle was RED and today's live candle is GREEN (pullback)."""
+def scan_yesterday_red_today_green_pullback(
+    fyers,
+    stock_list,
+    fno_set,
+    timeframe: str = "1 Day",
+    apply_ema_filter: bool = True,
+    require_reclaim: bool = False,
+):
+    """Finds stocks where previous candle (1 Day or 1 Month) was RED and current candle is GREEN (pullback)."""
     st.session_state["last_fyers_error"] = ""
     f_symbols = [clean_symbol_to_fyers(s) for s in stock_list]
 
@@ -738,10 +745,11 @@ def scan_yesterday_red_today_green_pullback(fyers, stock_list, fno_set, apply_em
             st.session_state["last_fyers_error"] = f"Quotes Error: {e}"
         time.sleep(0.2)
 
-    # 2. Historical daily candles + filter
+    # 2. Historical candles + filter
     results = []
     data_ok = 0
     today_date = now_ist().date()
+    days_back = 365 if timeframe == "1 Month" else 95
 
     def _check_one(sym: str):
         f_sym = clean_symbol_to_fyers(sym)
@@ -754,55 +762,125 @@ def scan_yesterday_red_today_green_pullback(fyers, stock_list, fno_set, apply_em
         if today_open is None or today_ltp is None:
             return None, False
 
-        df = fetch_fyers_history_df(fyers, f_sym, resolution="D", days_back=95)
+        df = fetch_fyers_history_df(fyers, f_sym, resolution="D", days_back=days_back)
         if df.empty or len(df) < 55:
             return None, False
 
-        # जर history मध्ये आजची अपूर्ण कॅन्डल आली असेल तर तिला वगळून कालची शेवटची पूर्ण कॅन्डल घ्या
-        if df.iloc[-1]["dt"].date() >= today_date and len(df) >= 2:
-            hist_df = df.iloc[:-1].copy().reset_index(drop=True)
+        if timeframe == "1 Month":
+            # Resample daily candles into Monthly candles
+            df_m = df.copy()
+            df_m["ym"] = df_m["dt"].dt.to_period("M")
+            monthly = df_m.groupby("ym", sort=True).agg(
+                open=("open", "first"),
+                high=("high", "max"),
+                low=("low", "min"),
+                close=("close", "last"),
+                volume=("volume", "sum"),
+                dt=("dt", "last"),
+            ).reset_index()
+
+            if len(monthly) < 2:
+                return None, True
+
+            current_ym = pd.Timestamp(today_date).to_period("M")
+            if monthly.iloc[-1]["ym"] == current_ym:
+                prev_c = monthly.iloc[-2]
+                curr_open = float(monthly.iloc[-1]["open"])
+                curr_ltp = float(today_ltp)
+            else:
+                prev_c = monthly.iloc[-1]
+                curr_open = float(today_open)
+                curr_ltp = float(today_ltp)
+
+            prev_open, prev_close = float(prev_c["open"]), float(prev_c["close"])
+            was_red_prev = prev_close < prev_open
+            is_green_curr = curr_ltp > curr_open
+
+            if not (was_red_prev and is_green_curr):
+                return None, True
+
+            reclaimed_prev_close = curr_ltp > prev_close
+            if require_reclaim and not reclaimed_prev_close:
+                return None, True
+
+            # Use daily closes for EMA 20 / EMA 50 trend confirmation
+            if df.iloc[-1]["dt"].date() >= today_date and len(df) >= 2:
+                hist_daily = df.iloc[:-1]["close"]
+            else:
+                hist_daily = df["close"]
+            closes = pd.concat([hist_daily, pd.Series([curr_ltp])], ignore_index=True)
+            ema_20 = float(compute_ema(closes, 20).iloc[-1])
+            ema_50 = float(compute_ema(closes, 50).iloc[-1])
+
+            if apply_ema_filter and not (curr_ltp > ema_50 and ema_20 >= ema_50 * 0.99):
+                return None, True
+
+            chg_from_prev_close = ((curr_ltp - prev_close) / prev_close * 100.0) if prev_close else 0.0
+            curr_green_pct = ((curr_ltp - curr_open) / curr_open * 100.0) if curr_open else 0.0
+            tag = "F&O" if sym in fno_set else "Nifty 500"
+
+            return {
+                "Stock": sym,
+                "Category": tag,
+                "Timeframe": "1 Month",
+                "Prev Close": round(prev_close, 2),
+                "Curr Open": round(curr_open, 2),
+                "LTP": round(curr_ltp, 2),
+                "Green %": round(curr_green_pct, 2),
+                "Chg vs Prev Close %": round(chg_from_prev_close, 2),
+                "Reclaimed Prev Close": "✅ होय" if reclaimed_prev_close else "⏳ नाही",
+                "EMA 20": round(ema_20, 2),
+                "EMA 50": round(ema_50, 2),
+                "Prev Period": str(prev_c["ym"]),
+            }, True
+
         else:
-            hist_df = df
+            # 1 Day Timeframe: Yesterday RED + Today GREEN
+            if df.iloc[-1]["dt"].date() >= today_date and len(df) >= 2:
+                hist_df = df.iloc[:-1].copy().reset_index(drop=True)
+            else:
+                hist_df = df
 
-        if len(hist_df) < 55:
-            return None, True
+            if len(hist_df) < 55:
+                return None, True
 
-        prev = hist_df.iloc[-1]
-        prev_open, prev_close = float(prev["open"]), float(prev["close"])
-        was_red_yesterday = prev_close < prev_open
-        is_green_today = float(today_ltp) > float(today_open)
+            prev = hist_df.iloc[-1]
+            prev_open, prev_close = float(prev["open"]), float(prev["close"])
+            was_red_yesterday = prev_close < prev_open
+            is_green_today = float(today_ltp) > float(today_open)
 
-        if not (was_red_yesterday and is_green_today):
-            return None, True
+            if not (was_red_yesterday and is_green_today):
+                return None, True
 
-        reclaimed_prev_close = float(today_ltp) > prev_close
-        if require_reclaim and not reclaimed_prev_close:
-            return None, True
+            reclaimed_prev_close = float(today_ltp) > prev_close
+            if require_reclaim and not reclaimed_prev_close:
+                return None, True
 
-        closes = pd.concat([hist_df["close"], pd.Series([float(today_ltp)])], ignore_index=True)
-        ema_20 = float(compute_ema(closes, 20).iloc[-1])
-        ema_50 = float(compute_ema(closes, 50).iloc[-1])
+            closes = pd.concat([hist_df["close"], pd.Series([float(today_ltp)])], ignore_index=True)
+            ema_20 = float(compute_ema(closes, 20).iloc[-1])
+            ema_50 = float(compute_ema(closes, 50).iloc[-1])
 
-        if apply_ema_filter and not (float(today_ltp) > ema_50 and ema_20 >= ema_50 * 0.99):
-            return None, True
+            if apply_ema_filter and not (float(today_ltp) > ema_50 and ema_20 >= ema_50 * 0.99):
+                return None, True
 
-        chg_from_prev_close = ((float(today_ltp) - prev_close) / prev_close * 100.0) if prev_close else 0.0
-        intraday_chg = ((float(today_ltp) - float(today_open)) / float(today_open) * 100.0) if today_open else 0.0
-        tag = "F&O" if sym in fno_set else "Nifty 500"
+            chg_from_prev_close = ((float(today_ltp) - prev_close) / prev_close * 100.0) if prev_close else 0.0
+            intraday_chg = ((float(today_ltp) - float(today_open)) / float(today_open) * 100.0) if today_open else 0.0
+            tag = "F&O" if sym in fno_set else "Nifty 500"
 
-        return {
-            "Stock": sym,
-            "Category": tag,
-            "Prev Close": round(prev_close, 2),
-            "Today Open": round(float(today_open), 2),
-            "LTP": round(float(today_ltp), 2),
-            "Today Green %": round(intraday_chg, 2),
-            "Chg vs Prev Close %": round(chg_from_prev_close, 2),
-            "Reclaimed Prev Close": "✅ होय" if reclaimed_prev_close else "⏳ नाही",
-            "EMA 20": round(ema_20, 2),
-            "EMA 50": round(ema_50, 2),
-            "Prev Date": prev["dt"].strftime("%Y-%m-%d"),
-        }, True
+            return {
+                "Stock": sym,
+                "Category": tag,
+                "Timeframe": "1 Day",
+                "Prev Close": round(prev_close, 2),
+                "Curr Open": round(float(today_open), 2),
+                "LTP": round(float(today_ltp), 2),
+                "Green %": round(intraday_chg, 2),
+                "Chg vs Prev Close %": round(chg_from_prev_close, 2),
+                "Reclaimed Prev Close": "✅ होय" if reclaimed_prev_close else "⏳ नाही",
+                "EMA 20": round(ema_20, 2),
+                "EMA 50": round(ema_50, 2),
+                "Prev Period": prev["dt"].strftime("%Y-%m-%d"),
+            }, True
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         futures = {ex.submit(_check_one, s): s for s in stock_list}
@@ -816,10 +894,10 @@ def scan_yesterday_red_today_green_pullback(fyers, stock_list, fno_set, apply_em
             except Exception:
                 continue
 
-    diag = f"एकूण तपासलेले: {len(stock_list)} | Fyers डेटा: {data_ok} | Pullback सापडलेले: {len(results)}"
+    diag = f"Timeframe: {timeframe} | एकूण तपासलेले: {len(stock_list)} | Fyers डेटा: {data_ok} | Pullback सापडलेले: {len(results)}"
     if not results:
         return pd.DataFrame(), diag
-    df_out = pd.DataFrame(results).sort_values(by="Today Green %", ascending=False).reset_index(drop=True)
+    df_out = pd.DataFrame(results).sort_values(by="Green %", ascending=False).reset_index(drop=True)
     return df_out, diag
 
 # ---------------------------------------------------------------------------
@@ -917,7 +995,7 @@ TAB_OPTIONS = [
     "3️⃣ Nifty 500 Stocks (15m Auto Scan + S/R + Telegram)",
     "4️⃣ Daily Timeframe Scan (3:15 ते 3:25 PM — F&O + Nifty 500)",
     "5️⃣ सोमवार ते शनिवार लाईव्ह न्यूज आणि स्टॉक परिणाम",
-    "6️⃣ काल रेड + आज ग्रीन Pullback (Daily + Live)",
+    "6️⃣ रेड + ग्रीन Pullback (1 Day / 1 Month — Live)",
 ]
 selected_tab = st.radio("विभाग निवडा:", TAB_OPTIONS, index=1, label_visibility="collapsed")
 st.divider()
@@ -1097,13 +1175,19 @@ elif selected_tab == TAB_OPTIONS[4]:
         st.info("बातम्या पाहण्यासाठी वरचे 'लाईव्ह न्यूज आणि स्टॉक परिणाम आणा' बटण दाबा.")
 
 # ---------------------------------------------------------------------------
-# TAB 6: YESTERDAY RED + TODAY GREEN PULLBACK SCANNER (DAILY + LIVE)
+# TAB 6: RED + GREEN PULLBACK SCANNER (1 DAY / 1 MONTH — LIVE)
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[5]:
-    st.subheader("6️⃣ काल रेड + आज ग्रीन Pullback (Daily + Live)")
-    st.caption("कालची डेली कॅन्डल रेड (Prev Close < Prev Open) आणि आजची लाईव्ह कॅन्डल ग्रीन (LTP > Today Open) असलेले स्टॉक्स शोधा.")
+    st.subheader("6️⃣ रेड + ग्रीन Pullback (1 Day / 1 Month — Live)")
+    st.caption("मागील कॅन्डल रेड (Prev Close < Prev Open) आणि चालू कॅन्डल ग्रीन (LTP > Curr Open) असलेले स्टॉक्स शोधा — 1 Day किंवा 1 Month पर्यायाने.")
 
-    col_u, col_f1, col_f2 = st.columns(3)
+    col_tf, col_u, col_f1, col_f2 = st.columns(4)
+    with col_tf:
+        tf_choice = st.selectbox(
+            "Timeframe निवडा:",
+            ["1 Day", "1 Month"],
+            index=0,
+        )
     with col_u:
         universe_choice = st.selectbox(
             "कोणती यादी स्कॅन करायची?",
@@ -1113,7 +1197,7 @@ elif selected_tab == TAB_OPTIONS[5]:
     with col_f1:
         apply_ema_filter = st.checkbox("EMA Trend Filter (LTP > EMA50 & EMA20 ≥ EMA50×0.99)", value=True)
     with col_f2:
-        require_reclaim = st.checkbox("फक्त कालच्या Close च्या वर असलेले (Reclaimed)", value=False)
+        require_reclaim = st.checkbox("फक्त मागील Close च्या वर असलेले (Reclaimed)", value=False)
 
     if universe_choice == "F&O Stocks":
         target_list = fno_list
@@ -1122,15 +1206,16 @@ elif selected_tab == TAB_OPTIONS[5]:
     else:
         target_list = combined_fno_n500[:200]
 
-    if st.button("🚀 Pullback स्टॉक्स स्कॅन करा"):
+    if st.button(f"🚀 Pullback स्टॉक्स स्कॅन करा ({tf_choice})"):
         if fyers is None:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
-            with st.spinner(f"{len(target_list)} स्टॉक्सवर Pullback स्कॅन सुरू आहे (Daily History + Live Quotes)..."):
+            with st.spinner(f"{len(target_list)} स्टॉक्सवर {tf_choice} Pullback स्कॅन सुरू आहे (History + Live Quotes)..."):
                 df_t6, diag_t6 = scan_yesterday_red_today_green_pullback(
                     fyers,
                     target_list,
                     set(fno_list),
+                    timeframe=tf_choice,
                     apply_ema_filter=apply_ema_filter,
                     require_reclaim=require_reclaim,
                 )
@@ -1144,7 +1229,7 @@ elif selected_tab == TAB_OPTIONS[5]:
 
     df_t6_show = st.session_state.get("t6_pullback_df", pd.DataFrame())
     if not df_t6_show.empty:
-        st.success(f"✅ {len(df_t6_show)} Pullback स्टॉक्स सापडले!")
+        st.success(f"✅ {len(df_t6_show)} Pullback स्टॉक्स सापडले ({tf_choice})!")
         st.dataframe(df_t6_show, use_container_width=True, hide_index=True)
     else:
         st.info("रिझल्ट पाहण्यासाठी वरचे '🚀 Pullback स्टॉक्स स्कॅन करा' बटण दाबा.")
