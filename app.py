@@ -545,7 +545,7 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
 def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, tab_label: str = ""):
     st.session_state["last_fyers_error"] = ""
     results = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=12) as ex:
         futures = {ex.submit(scan_single_stock_15m, fyers, s, is_fno): s for s in symbol_list}
         for fut in as_completed(futures):
             try:
@@ -606,7 +606,7 @@ def scan_daily_315_325(fyers, stock_list, fno_set):
     st.session_state["last_fyers_error"] = ""
     results = []
     data_ok = 0
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=12) as ex:
         futures = {ex.submit(fetch_fyers_history_df, fyers, s, "D", 220): s for s in stock_list}
         for fut in as_completed(futures):
             sym = futures[fut]
@@ -882,7 +882,7 @@ def scan_yesterday_red_today_green_pullback(
                 "Prev Period": prev["dt"].strftime("%Y-%m-%d"),
             }, True
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=12) as ex:
         futures = {ex.submit(_check_one, s): s for s in stock_list}
         for fut in as_completed(futures):
             try:
@@ -1043,7 +1043,7 @@ if selected_tab == TAB_OPTIONS[0]:
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[1]:
     st.subheader("2️⃣ FnO Stocks — 15 मिनिटे क्लोज्ड-कॅन्डल ऑटो स्कॅनर")
-    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | S/R (PDH/PDL/PDC/Day Open), वाढते Volume आणि फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
+    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | एकूण स्टॉक्स: {len(n500_non_fno)} (पूर्ण Nifty 500 non-F&O) | S/R, वाढते Volume व फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
 
     auto_run_t2 = fyers is not None and st.session_state["last_scan_slot_t2"] != current_slot_15m
     manual_t2 = st.button("🚀 आता मॅन्युअल FnO 15m स्कॅन करा (नो Telegram अलर्ट)")
@@ -1079,7 +1079,7 @@ elif selected_tab == TAB_OPTIONS[1]:
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[2]:
     st.subheader("3️⃣ Nifty 500 Stocks — 15 मिनिटे क्लोज्ड-कॅन्डल ऑटो स्कॅनर")
-    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | S/R (PDH/PDL/PDC/Day Open), वाढते Volume आणि फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
+    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | एकूण स्टॉक्स: {len(n500_non_fno)} (पूर्ण Nifty 500 non-F&O) | S/R, वाढते Volume व फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
 
     auto_run_t3 = fyers is not None and st.session_state["last_scan_slot_t3"] != current_slot_15m
     manual_t3 = st.button("🚀 आता मॅन्युअल Nifty 500 15m स्कॅन करा (नो Telegram अलर्ट)")
@@ -1091,7 +1091,7 @@ elif selected_tab == TAB_OPTIONS[2]:
             is_auto = bool(auto_run_t3 and not manual_t3)
             with st.spinner("Nifty 500 स्टॉक्सचे 15m क्लोज्ड-कॅन्डल स्कॅनिंग सुरू आहे..."):
                 df_res, diag = run_fast_15m_scan(
-                    fyers, n500_non_fno[:150], is_fno=False, send_tg=is_auto, tab_label="Nifty 500 15m"
+                    fyers, n500_non_fno, is_fno=False, send_tg=is_auto, tab_label="Nifty 500 15m"
                 )
                 st.session_state["t3_results_df"] = df_res
                 st.session_state["t3_diag"] = diag
@@ -1125,7 +1125,7 @@ elif selected_tab == TAB_OPTIONS[3]:
             st.error("कृपया आधी Fyers Access Token सेट करा.")
         else:
             with st.spinner("F&O + Nifty 500 चे Daily Timeframe विश्लेषण सुरू आहे..."):
-                df_res, diag = scan_daily_315_325(fyers, combined_fno_n500[:150], set(fno_list))
+                df_res, diag = scan_daily_315_325(fyers, combined_fno_n500, set(fno_list))
                 st.session_state["t4_results_df"] = df_res
                 st.session_state["t4_diag"] = diag
                 if auto_run_t4:
@@ -1202,9 +1202,9 @@ elif selected_tab == TAB_OPTIONS[5]:
     if universe_choice == "F&O Stocks":
         target_list = fno_list
     elif universe_choice == "Nifty 500 Stocks":
-        target_list = n500_list[:200]
+        target_list = n500_list
     else:
-        target_list = combined_fno_n500[:200]
+        target_list = combined_fno_n500
 
     if st.button(f"🚀 Pullback स्टॉक्स स्कॅन करा ({tf_choice})"):
         if fyers is None:
