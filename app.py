@@ -2,6 +2,7 @@
 import os
 import json
 import time
+import re
 import requests
 import pandas as pd
 import numpy as np
@@ -65,6 +66,16 @@ except Exception:
 # ---------------------------------------------------------------------------
 IST_OFFSET = timedelta(hours=5, minutes=30)
 TOKEN_CACHE_FILE = ".fyers_daily_token.json"
+
+NEW_FNO_DEC_2026 = [
+    ("CUPID", "Healthcare"),
+    ("GROWW", "Financial Services"),
+    ("HBLENGINE", "Capital Goods"),
+    ("LENSKART", "Consumer Services"),
+    ("LLOYDSME", "Metals & Mining"),
+    ("TDPOWERSYS", "Capital Goods"),
+    ("WOCKPHARMA", "Healthcare"),
+]
 
 def now_ist():
     return datetime.utcnow() + IST_OFFSET
@@ -202,37 +213,86 @@ def send_telegram_message(text: str, bot_token: str = "", chat_id: str = "") -> 
         return False
 
 # ---------------------------------------------------------------------------
-# 7. LOAD UNIVERSE (NIFTY 500 & F&O)
+# 7. LOAD UNIVERSE (NIFTY 500 & F&O) — AUTO-HANDLES COMMA, TAB & SPACE CSV
 # ---------------------------------------------------------------------------
+def read_stock_csv_standardized(filepath: str) -> pd.DataFrame:
+    """
+    Reads either comma-separated (symbol,sector) OR tab/space-separated (Symbol Sector)
+    stock list files and returns a clean DataFrame with exact columns: ['symbol', 'sector'].
+    """
+    if not os.path.exists(filepath):
+        return pd.DataFrame(columns=["symbol", "sector"])
+
+    rows = []
+    try:
+        with open(filepath, "r", encoding="utf-8-sig", errors="ignore") as f:
+            lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+    except Exception:
+        return pd.DataFrame(columns=["symbol", "sector"])
+
+    if not lines:
+        return pd.DataFrame(columns=["symbol", "sector"])
+
+    first_line = lines[0]
+    is_comma_csv = "," in first_line
+
+    if is_comma_csv:
+        try:
+            df = pd.read_csv(filepath, encoding="utf-8-sig")
+            df.columns = [str(c).strip().lower() for c in df.columns]
+            sym_col = next(
+                (c for c in ["symbol", "ticker", "stock", "nse_symbol", "tradingsymbol"] if c in df.columns),
+                df.columns[0],
+            )
+            sec_col = next(
+                (c for c in ["sector", "industry", "group"] if c in df.columns),
+                None,
+            )
+            for _, r in df.iterrows():
+                s = str(r.get(sym_col, "")).strip().upper().replace("NSE:", "").replace("-EQ", "")
+                sec = str(r.get(sec_col, "")).strip() if sec_col else ""
+                if s and s not in ("NAN", "SYMBOL", "TICKER"):
+                    if sec.upper() == "NAN":
+                        sec = ""
+                    rows.append({"symbol": s, "sector": sec})
+        except Exception:
+            pass
+    else:
+        # Handle tab-separated or multi-space-separated files (like nifty500_stocks.csv)
+        for idx, ln in enumerate(lines):
+            parts = re.split(r"\t+|\s{2,}|\s+", ln, maxsplit=1)
+            s = parts[0].strip().upper().replace("NSE:", "").replace("-EQ", "")
+            sec = parts[1].strip() if len(parts) > 1 else ""
+            if idx == 0 and s in ("SYMBOL", "TICKER", "STOCK", "NSE_SYMBOL", "TRADINGSYMBOL"):
+                continue
+            if s:
+                rows.append({"symbol": s, "sector": sec})
+
+    if not rows:
+        return pd.DataFrame(columns=["symbol", "sector"])
+
+    out_df = pd.DataFrame(rows).drop_duplicates(subset=["symbol"]).sort_values("symbol").reset_index(drop=True)
+    return out_df
+
 @st.cache_data(ttl=3600)
-def load_local_symbol_list(filenames):
-    symbols = set()
+def load_local_symbol_df(filenames):
     for fname in filenames:
         if os.path.exists(fname):
-            try:
-                df = pd.read_csv(fname)
-                df.columns = [str(c).strip().lower() for c in df.columns]
-                sym_col = next(
-                    (c for c in ["symbol", "ticker", "stock", "nse_symbol", "tradingsymbol"] if c in df.columns),
-                    df.columns[0],
-                )
-                for raw in df[sym_col].dropna().astype(str):
-                    s = raw.strip().upper().replace("NSE:", "").replace("-EQ", "")
-                    if s and (s.isalnum() or "&" in s or "-" in s):
-                        symbols.add(s)
-            except Exception:
-                pass
-    return sorted(symbols)
+            df = read_stock_csv_standardized(fname)
+            if not df.empty:
+                return df, fname
+    return pd.DataFrame(columns=["symbol", "sector"]), None
 
 def clean_symbol_to_fyers(sym: str) -> str:
     s = str(sym).strip().upper().replace("NSE:", "").replace("-EQ", "")
     return f"NSE:{s}-EQ"
 
 def get_universes():
-    n500 = load_local_symbol_list(["nifty500_stocks.csv", "nifty500.csv", "ind_nifty500list.csv"])
-    fno = load_local_symbol_list(["fno_stocks.csv", "fno.csv"])
-    if not n500:
-        n500 = [
+    n500_df, n500_file = load_local_symbol_df(["nifty500_stocks.csv", "nifty500.csv", "ind_nifty500list.csv"])
+    fno_df, fno_file = load_local_symbol_df(["fno_stocks.csv", "fno.csv"])
+
+    if n500_df.empty:
+        fallback = [
             "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "BHARTIARTL", "ITC", "SBIN",
             "LT", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "MARUTI", "SUNPHARMA", "TITAN",
             "M&M", "TATAMOTORS", "NTPC", "POWERGRID", "ULTRATECH", "ADANIENT", "ADANIPORTS",
@@ -247,10 +307,26 @@ def get_universes():
             "PRESTIGE", "LODHA", "FEDERALBNK", "IDFCFIRSTB", "BANDHANBNK", "AUBANK", "CAMS",
             "ANGELONE", "BSE", "MCX", "CDSL", "KFINTECH", "TATAELXSI", "KPITTECH", "SONACOMS"
         ]
-    n500_set = set(n500)
-    fno_set = set(fno) if fno else set(n500[:50])
-    n500_non_fno = sorted(list(n500_set - fno_set)) if fno_set else sorted(list(n500_set))
-    return sorted(list(n500_set)), sorted(list(fno_set)), n500_non_fno
+        n500_df = pd.DataFrame([{"symbol": s, "sector": ""} for s in fallback])
+
+    # Auto-append the 7 new F&O stocks (effective 30 Dec 2026) if missing
+    new_fno_df = pd.DataFrame([{"symbol": s, "sector": sec} for s, sec in NEW_FNO_DEC_2026])
+    if fno_df.empty:
+        fno_df = new_fno_df.copy()
+    else:
+        existing_fno = set(fno_df["symbol"].tolist())
+        missing_rows = new_fno_df[~new_fno_df["symbol"].isin(existing_fno)]
+        if not missing_rows.empty:
+            fno_df = pd.concat([fno_df, missing_rows], ignore_index=True)
+
+    fno_df = fno_df.drop_duplicates(subset=["symbol"]).sort_values("symbol").reset_index(drop=True)
+    n500_df = n500_df.drop_duplicates(subset=["symbol"]).sort_values("symbol").reset_index(drop=True)
+
+    n500_list = n500_df["symbol"].tolist()
+    fno_list = fno_df["symbol"].tolist()
+    n500_non_fno = sorted(list(set(n500_list) - set(fno_list)))
+
+    return n500_list, fno_list, n500_non_fno, n500_df, fno_df, n500_file, fno_file
 
 # ---------------------------------------------------------------------------
 # 8. FYERS CLIENT, HISTORY & OPTION CHAIN (WITH ERROR DIAGNOSTICS)
@@ -495,7 +571,7 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
     df = fetch_fyers_history_df(fyers, sym, resolution="15", days_back=7)
     df_c = get_last_closed_candle_df(df, tf_minutes=15)
     if df_c.empty or len(df_c) < 15:
-        return None
+        return None, False
 
     last = df_c.iloc[-1]
     prev = df_c.iloc[-2]
@@ -504,16 +580,16 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
 
     # Strict: rising volume required
     if last["volume"] <= prev["volume"] and vol_ratio < 1.1:
-        return None
+        return None, True
 
     direction, pattern = detect_candlestick_pattern(df_c)
     if direction == "None":
-        return None
+        return None, True
 
     # Strict: only S/R patterns & no false breakouts
     on_sr, lvl_str, sr_type, is_false = check_sr_and_false_breakout(df_c)
     if not on_sr or is_false:
-        return None
+        return None, True
 
     df_c["rsi"] = compute_rsi(df_c["close"], 14)
     rsi_val = float(df_c.iloc[-1]["rsi"]) if pd.notna(df_c.iloc[-1]["rsi"]) else 50.0
@@ -540,22 +616,29 @@ def scan_single_stock_15m(fyers, sym: str, is_fno: bool):
         "Special 5m Setup": "⭐ BEST SETUP (5m Pullback High Break)" if has_5m else "-",
         "Candle Time": candle_ts,
         "LTP": round(float(last["close"]), 2),
-    }
+    }, True
 
 def run_fast_15m_scan(fyers, symbol_list, is_fno: bool, send_tg: bool = True, tab_label: str = ""):
     st.session_state["last_fyers_error"] = ""
     results = []
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    data_ok = 0
+    with ThreadPoolExecutor(max_workers=6) as ex:
         futures = {ex.submit(scan_single_stock_15m, fyers, s, is_fno): s for s in symbol_list}
         for fut in as_completed(futures):
             try:
-                res = fut.result()
+                res, ok = fut.result()
+                if ok:
+                    data_ok += 1
                 if res is not None:
                     results.append(res)
             except Exception:
                 continue
 
-    diag = f"स्कॅन केलेले स्टॉक्स: {len(symbol_list)} | अटी पूर्ण (S/R + Rising Vol + Closed Candle): {len(results)}"
+    diag = (
+        f"स्कॅन केलेले स्टॉक्स: {len(symbol_list)} | "
+        f"Fyers डेटा मिळाले: {data_ok} | "
+        f"अटी पूर्ण (S/R + Rising Vol + Closed Candle): {len(results)}"
+    )
     if not results:
         return pd.DataFrame(), diag
 
@@ -606,7 +689,7 @@ def scan_daily_315_325(fyers, stock_list, fno_set):
     st.session_state["last_fyers_error"] = ""
     results = []
     data_ok = 0
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         futures = {ex.submit(fetch_fyers_history_df, fyers, s, "D", 220): s for s in stock_list}
         for fut in as_completed(futures):
             sym = futures[fut]
@@ -767,7 +850,6 @@ def scan_yesterday_red_today_green_pullback(
             return None, False
 
         if timeframe == "1 Month":
-            # Resample daily candles into Monthly candles
             df_m = df.copy()
             df_m["ym"] = df_m["dt"].dt.to_period("M")
             monthly = df_m.groupby("ym", sort=True).agg(
@@ -803,7 +885,6 @@ def scan_yesterday_red_today_green_pullback(
             if require_reclaim and not reclaimed_prev_close:
                 return None, True
 
-            # Use daily closes for EMA 20 / EMA 50 trend confirmation
             if df.iloc[-1]["dt"].date() >= today_date and len(df) >= 2:
                 hist_daily = df.iloc[:-1]["close"]
             else:
@@ -835,7 +916,6 @@ def scan_yesterday_red_today_green_pullback(
             }, True
 
         else:
-            # 1 Day Timeframe: Yesterday RED + Today GREEN
             if df.iloc[-1]["dt"].date() >= today_date and len(df) >= 2:
                 hist_df = df.iloc[:-1].copy().reset_index(drop=True)
             else:
@@ -882,7 +962,7 @@ def scan_yesterday_red_today_green_pullback(
                 "Prev Period": prev["dt"].strftime("%Y-%m-%d"),
             }, True
 
-    with ThreadPoolExecutor(max_workers=12) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         futures = {ex.submit(_check_one, s): s for s in stock_list}
         for fut in as_completed(futures):
             try:
@@ -982,9 +1062,31 @@ st.subheader("🌐 Global Markets Performance (यादी)")
 gm_df = fetch_global_markets()
 st.dataframe(gm_df, use_container_width=True, hide_index=True)
 
-n500_list, fno_list, n500_non_fno = get_universes()
+n500_list, fno_list, n500_non_fno, n500_df, fno_df, n500_file, fno_file = get_universes()
 combined_fno_n500 = sorted(list(set(fno_list) | set(n500_list)))
-st.caption(f"Nifty 500: {len(n500_list)} | F&O: {len(fno_list)} | Nifty 500 (F&O वगळून): {len(n500_non_fno)} | एकूण: {len(combined_fno_n500)}")
+st.caption(
+    f"Nifty 500 ({n500_file or 'fallback'}): {len(n500_list)} | "
+    f"F&O ({fno_file or 'fallback'} + नवीन 7): {len(fno_list)} | "
+    f"Nifty 500 (F&O वगळून): {len(n500_non_fno)} | एकूण: {len(combined_fno_n500)}"
+)
+
+with st.expander("📥 स्वच्छ व समान Format मधील CSV फाईल्स डाउनलोड करा (symbol,sector)"):
+    st.caption("खालील दोन्ही CSV फाईल्स `symbol,sector` या समान कॉमा-सेपरेटेड फॉरमॅटमध्ये आहेत. येथून डाउनलोड करून GitHub वर थेट रिप्लेस करा.")
+    dc1, dc2 = st.columns(2)
+    with dc1:
+        st.download_button(
+            label=f"⬇️ Updated fno_stocks.csv ({len(fno_df)} स्टॉक्स)",
+            data=fno_df.to_csv(index=False).encode("utf-8"),
+            file_name="fno_stocks.csv",
+            mime="text/csv",
+        )
+    with dc2:
+        st.download_button(
+            label=f"⬇️ Fixed nifty500_stocks.csv ({len(n500_df)} स्टॉक्स)",
+            data=n500_df.to_csv(index=False).encode("utf-8"),
+            file_name="nifty500_stocks.csv",
+            mime="text/csv",
+        )
 
 # ---------------------------------------------------------------------------
 # 16. VERTICALLY STACKED TABS (6 TABS)
@@ -1043,7 +1145,7 @@ if selected_tab == TAB_OPTIONS[0]:
 # ---------------------------------------------------------------------------
 elif selected_tab == TAB_OPTIONS[1]:
     st.subheader("2️⃣ FnO Stocks — 15 मिनिटे क्लोज्ड-कॅन्डल ऑटो स्कॅनर")
-    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | एकूण स्टॉक्स: {len(n500_non_fno)} (पूर्ण Nifty 500 non-F&O) | S/R, वाढते Volume व फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
+    st.caption(f"ऑटो स्कॅन स्लॉट: {current_slot_15m} IST | एकूण स्टॉक्स: {len(fno_list)} (पूर्ण F&O + नवीन 7) | S/R, वाढते Volume व फॉल्स ब्रेकआउट फिल्टर सक्रिय.")
 
     auto_run_t2 = fyers is not None and st.session_state["last_scan_slot_t2"] != current_slot_15m
     manual_t2 = st.button("🚀 आता मॅन्युअल FnO 15m स्कॅन करा (नो Telegram अलर्ट)")
